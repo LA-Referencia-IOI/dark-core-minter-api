@@ -214,6 +214,45 @@ def preflight_authority(orchestrator, authority_id: str, naans: Iterable[str]):
     return authority
 
 
+IMPORT_BATCH_SIZE = 20
+
+
+def publish_import_batch(orchestrator, authority_id, rows, wallet, handle, writer, counts):
+    """Checkpoint per ARK and stop sending after an uncertain pipeline outcome."""
+    from dark_core_lib import ARKPublishOperation
+
+    operations = [
+        ARKPublishOperation(
+            ref=row.darkidentifier, action="create", naan=row.naan,
+            name=row.name, url=row.itemurl, cid="",
+        )
+        for row in rows
+    ]
+    try:
+        replies = orchestrator.publish_ark_operations(
+            uuid=authority_id, operations=operations, pipeline_size=len(rows),
+        )
+        results = {reply.ref: (reply.status, reply.error) for reply in replies}
+        if len(results) != len(replies):
+            raise RuntimeError("Duplicate references returned by the publication pipeline")
+    except Exception as exc:
+        results = {row.darkidentifier: ("ambiguous", str(exc)) for row in rows}
+
+    safe_to_continue = True
+    for row in rows:
+        status, error = results.get(row.darkidentifier, ("ambiguous", "Missing publication result"))
+        confirmed = status == "confirmed"
+        safe_to_continue &= status in {"confirmed", "reverted"}
+        counts["created" if confirmed else "failed"] += 1
+        write_result(
+            handle, writer, row_number=row.row_number, darkidentifier=row.darkidentifier,
+            itemurl=row.itemurl, naan=row.naan, name=row.name,
+            status="created" if confirmed else "failed", owner=wallet if confirmed else "",
+            error="" if confirmed else f"{status}: {error or 'Publication not confirmed'}",
+        )
+    return safe_to_continue
+
+
 def import_rows(
     *,
     orchestrator,
@@ -222,9 +261,12 @@ def import_rows(
     invalid_rows: list[InvalidRow],
     results_path: Path,
     execute: bool,
+    batch_size: int = IMPORT_BATCH_SIZE,
 ) -> dict[str, int]:
     """Validate ownership/existence and optionally create all valid ARKs."""
 
+    if batch_size < 1:
+        raise ValueError("Batch size must be positive")
     authority = preflight_authority(orchestrator, authority_id, (row.naan for row in rows))
     authority_wallet = authority.wallet_address.lower()
     completed = load_completed(results_path) if execute else {}
@@ -251,6 +293,7 @@ def import_rows(
                 error=invalid.error,
             )
 
+        pending = []
         for row in rows:
             completed_url, completed_owner = completed.get(row.darkidentifier, (None, None))
             if completed_url == row.itemurl and completed_owner == authority_wallet:
@@ -319,25 +362,7 @@ def import_rows(
                     )
                     continue
 
-                created = orchestrator.create_ark(
-                    uuid=authority_id,
-                    naan=row.naan,
-                    name=row.name,
-                    url=row.itemurl,
-                    cid="",
-                )
-                counts["created"] += 1
-                write_result(
-                    handle,
-                    writer,
-                    row_number=row.row_number,
-                    darkidentifier=row.darkidentifier,
-                    itemurl=row.itemurl,
-                    naan=row.naan,
-                    name=row.name,
-                    status="created",
-                    owner=created.owner,
-                )
+                pending.append(row)
             except Exception as exc:  # Keep a large migration resumable after one bad row.
                 counts["failed"] += 1
                 write_result(
@@ -351,6 +376,17 @@ def import_rows(
                     status="failed",
                     error=str(exc),
                 )
+            if len(pending) == batch_size:
+                if not publish_import_batch(
+                    orchestrator, authority_id, pending, authority.wallet_address, handle, writer, counts
+                ):
+                    return counts
+                pending.clear()
+
+        if pending:
+            publish_import_batch(
+                orchestrator, authority_id, pending, authority.wallet_address, handle, writer, counts
+            )
     finally:
         handle.close()
     return counts
@@ -371,6 +407,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--limit", type=int, help="Process at most this many CSV rows")
     parser.add_argument(
+        "--batch-size", type=int, default=IMPORT_BATCH_SIZE,
+        help="Maximum transactions per pipeline window (default: %(default)s)",
+    )
+    parser.add_argument(
         "--execute",
         action="store_true",
         help="Submit transactions. Without this flag the command is a dry run.",
@@ -382,6 +422,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.limit is not None and args.limit <= 0:
         print("error: --limit must be greater than zero", file=sys.stderr)
+        return 2
+    if args.batch_size < 1:
+        print("error: --batch-size must be positive", file=sys.stderr)
         return 2
     if not args.csv_file.is_file():
         print(f"error: CSV file not found: {args.csv_file}", file=sys.stderr)
@@ -407,6 +450,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             invalid_rows=invalid_rows,
             results_path=results_path,
             execute=args.execute,
+            batch_size=args.batch_size,
         )
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)

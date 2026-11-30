@@ -116,7 +116,14 @@ dark-import-arks records.csv \
 Before writing, it verifies that the authority is active and is authorized for
 every NAAN in the valid input. Existing ARKs with the same owner and URL are
 skipped; different owner or URL values are reported as conflicts. The result
-CSV is flushed after each row and can be reused as a checkpoint.
+CSV is flushed after each row and can be reused as a checkpoint. The importer
+sends windows of up to 20 transactions by default through the Minter publication
+pipeline. Use `--batch-size` to change the window size. Each ARK is published
+in its own transaction. An uncertain outcome stops further submissions.
+Run only one publisher for the authority wallet at a time. After an interruption,
+let pending transactions settle and rerun with the same input and result CSV.
+The importer checks the chain for ARKs without a completed checkpoint and skips
+records whose owner and target already match.
 
 `dark-check-naans` is read-only: without an authority it lists the unique NAANs
 in a CSV, and with one it verifies assignments. To list only missing NAANs:
