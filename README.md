@@ -63,17 +63,23 @@ the replication worker continues observing until both CIDs reach
 `REPLICATION_TARGET_REPLICAS`; only then are local payloads purged.
 
 The current selector uses pages of 100 by default and batches up to 200 unique
-CIDs. First-pin work has priority. A persisted per-ARK schedule avoids polling
+CIDs. First-pin work has priority. Once per maintenance interval, due
+durability checks use spare slots in the same page. When the page is full,
+one slot goes to durability. With a page of one, the next turn goes to a
+waiting first pin. Both queues share the same batched status requests.
+A persisted per-ARK schedule avoids polling
 Cluster continuously: first pins use 15 s, 1 min and then 5 min; final
 durability uses 5 min, 15 min and then hourly.
 
-The current two-phase policy requests one initial Cluster allocation. After
+With finite replication, Store requests one initial Cluster allocation. After
 publication, the replication worker promotes existing pins to the configured
 target only when SQL shows no metadata persistence backlog and no pending
 first-pin availability work. This promotion is asynchronous; the worker then
 observes the pins and purges only after both CIDs reach the target.
+With `pin_everywhere`, Cluster manages placement and the worker observes
+the replica counts without requesting promotions.
 
-Store initially requests one allocation. A publication threshold above one can
+With one initial allocation, a publication threshold above one can
 therefore leave a new record waiting if no separate mechanism supplies additional
 pins: promotion to the durability target runs only after publication. Use a
 threshold of one for this workflow until pre-publication promotion is supported

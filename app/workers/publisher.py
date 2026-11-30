@@ -11,6 +11,8 @@ import logging
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from math import ceil
+from time import monotonic
 from typing import Any, Optional
 
 import httpx
@@ -36,7 +38,7 @@ from app.models.processing import (
     ProcessingWaitReason,
 )
 from app.models.states import ARKState
-from app.repositories.ark_repository import ARKRepository, _ready_for_processing, parse_ark
+from app.repositories.ark_repository import ARKRepository, ReconciliationCandidate, _ready_for_processing, parse_ark
 from app.utils.logging import rate_limited_warning
 
 logger = logging.getLogger(__name__)
@@ -313,6 +315,8 @@ class ReplicationReconciliationWorker(_Stats):
         self._effective_promotion_batch_size = self.promotion_batch_size
         self._low_pressure_cycles = 0
         self.maintenance_cycle_seconds = max(int(maintenance_cycle_seconds), 1)
+        self._next_maintenance_poll = 0.0
+        self._first_pin_owed = False
         self.idle_sleep_seconds = max(int(idle_sleep_seconds), 1)
         self._recent_statuses: dict[str, tuple[datetime, Any]] = {}
         self._init_stats()
@@ -555,30 +559,50 @@ class ReplicationReconciliationWorker(_Stats):
                 self._error(ark, f"replication reconciliation failed: {exc}")
                 return {**result, "failed": 1}
 
+    def _maintenance_delay(self) -> int:
+        return max(0, ceil(self._next_maintenance_poll - monotonic()))
+
+    def _select_page(
+        self, repo: ARKRepository
+    ) -> tuple[list[ReconciliationCandidate], list[ReconciliationCandidate]]:
+        first = repo.get_reconciliation_candidates(self.page_size, int(ProcessingStage.AVAILABILITY))
+        if self._first_pin_owed and first:
+            # With a single slot, give a displaced first pin the next turn.
+            self._first_pin_owed = False
+            return first, []
+        if self._maintenance_delay():
+            return first, []
+
+        # Fill spare slots first. A full page yields one slot per interval.
+        slots = max(1, self.page_size - len(first))
+        limit = min(slots, (self.promotion_batch_size + 1) // 2)
+        durability = repo.get_reconciliation_candidates(limit, int(ProcessingStage.REPLICATION))
+        self._next_maintenance_poll = monotonic() + self.maintenance_cycle_seconds
+        self._first_pin_owed = self.page_size == 1 and bool(first and durability)
+        return first[:self.page_size - len(durability)], durability
+
     def run_publish_cycle(self) -> None:
         started, before = self._start()
         db = SessionLocal()()
-        maintenance = False
         try:
             repo = ARKRepository(db)
-            records = repo.get_reconciliation_candidates(self.page_size, int(ProcessingStage.AVAILABILITY))
-            if not records and not repo.has_critical_reconciliation_backlog():
-                maintenance = True
-                # A durability ARK has two CIDs.  Bound the observation page
-                # to the promotion budget as well: querying 200 CIDs per
-                # second to promote only a small subset was itself enough to
-                # saturate Store API and Cluster.
-                maintenance_page_size = max(1, min(
-                    self.page_size, (self.promotion_batch_size + 1) // 2
-                ))
-                records = repo.get_reconciliation_candidates(
-                    maintenance_page_size, int(ProcessingStage.REPLICATION)
-                )
-            self.stats["last_reconciliation_mode"] = "maintenance" if maintenance else "first_pin"
-            self.stats["last_maintenance_block_reason"] = None if maintenance or records else "critical_backlog"
-            ark_cids = {record.ark: (record.level1_cid, record.level2_cid) for record in records}
+            first, durability = self._select_page(repo)
+            # Observations share a page. Finite-policy promotion writes keep
+            # their existing restriction to periods without critical work.
+            promote = (
+                bool(durability) and not first and not self.pin_everywhere
+                and not repo.has_critical_reconciliation_backlog()
+            )
+            ark_cids = {r.ark: (r.level1_cid, r.level2_cid) for r in first + durability}
         finally:
             db.close()
+        mode = "first_pin"
+        if durability:
+            mode = "mixed" if first else "maintenance"
+        self.stats["last_reconciliation_mode"] = mode
+        self.stats["last_maintenance_block_reason"] = (
+            "critical_backlog" if durability and not self.pin_everywhere and not promote else None
+        )
         unique_cids = sorted({cid for pair in ark_cids.values() for cid in pair})
         observed: dict[str, Any] = {}
         observed_at = _now()
@@ -643,7 +667,7 @@ class ReplicationReconciliationWorker(_Stats):
         pressure_percent = (100.0 * pressured_cids / len(observed)) if observed else 0.0
         self._update_promotion_budget(pressure_percent)
         promotion_failures = 0
-        if maintenance:
+        if promote:
             self.stats["last_replication_promotions"] = 0
             # Observe first.  Only CIDs whose actual Cluster allocation is
             # below the policy target need a promotion command.  A successful
@@ -739,6 +763,8 @@ class ReplicationReconciliationWorker(_Stats):
             totals["waiting"], totals["failed"] + promotion_failures, status_latency_ms, promotion_latency_ms,
             pressure_percent, self._effective_promotion_batch_size,
         )
+        if durability:
+            self._next_maintenance_poll = monotonic() + self.maintenance_cycle_seconds
         self._finish(started, before)
 
     def next_wake_plan(self, runtime: dict[str, Any]) -> tuple[int, str] | None:
@@ -749,13 +775,9 @@ class ReplicationReconciliationWorker(_Stats):
             due = repository.get_reconciliation_candidates(1, int(ProcessingStage.AVAILABILITY))
             if due:
                 return 0, "continue_due_work"
-            # Maintenance must never run ahead of a first-pin backlog.  When
-            # it is eligible, pace pages even if a historical backlog makes
-            # many records due at once.
-            if not repository.has_critical_reconciliation_backlog():
-                due = repository.get_reconciliation_candidates(1, int(ProcessingStage.REPLICATION))
-                if due:
-                    return self.maintenance_cycle_seconds, "maintenance_paced"
+            if repository.get_reconciliation_candidates(1, int(ProcessingStage.REPLICATION)):
+                delay = self._maintenance_delay()
+                return delay, "maintenance_paced"
             next_due = repository.get_next_reconciliation_action_at()
         finally:
             db.close()

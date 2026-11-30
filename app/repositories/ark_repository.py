@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
-from sqlalchemy import and_, or_, update
+from sqlalchemy import and_, func, or_, update
 from sqlalchemy.orm import Session
 
 from app.database.models import ARKRecord, ARKMetadata, ProcessingErrorCodeModel
@@ -452,6 +452,11 @@ class ARKRepository:
     ) -> List[ReconciliationCandidate]:
         """Return CIDs with the selector in one SQL query, not N+1 lookups."""
         now = _utc_now()
+        due_order = ARKRecord.next_action_at.asc().nullsfirst()
+        if stage == int(ProcessingStage.REPLICATION):
+            # Newly published rows have no retry time. Order them by publication
+            # time alongside due retries so a continuous inflow cannot bury either.
+            due_order = func.coalesce(ARKRecord.next_action_at, ARKRecord.updated_at).asc()
         rows = (
             self.db.query(ARKRecord, ARKMetadata)
             .join(ARKMetadata, ARKMetadata.ark_record_id == ARKRecord.id)
@@ -462,7 +467,7 @@ class ARKRepository:
                 ARKRecord.processing_stage == int(stage),
             )
             .order_by(
-                ARKRecord.next_action_at.asc().nullsfirst(),
+                due_order,
                 ARKMetadata.replication_checked_at.asc().nullsfirst(),
                 ARKRecord.id.asc(),
             )

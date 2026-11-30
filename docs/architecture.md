@@ -297,7 +297,7 @@ sequenceDiagram
 
     Supervisor->>Worker: run_publish_cycle()
     Worker->>Repo: get_reconciliation_candidates(page_size, stage)
-    Repo->>DB: select due AVAILABILITY candidates or REPLICATION maintenance candidates
+    Repo->>DB: select due AVAILABILITY and paced REPLICATION candidates within one page
     Worker->>Store: POST /v1/status/batch for selected CIDs
     loop each selected ARK (configurable concurrency)
         Worker->>DB: acquire advisory lock and recheck eligibility
