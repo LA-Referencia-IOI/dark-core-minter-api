@@ -334,9 +334,9 @@ sequenceDiagram
 
 Important points:
 - reserve only assigns identifiers; it does not accept or persist a `target`
-- `minimal_metadata` is the validated Level-1 JSON payload.
-- `original_metadata` is the raw Level-2 payload.
-- For `RESERVED -> DRAFT`, the `target` URL is required.
+- A deposit may supply `{"title": "Atlas"}` as its entire `minimal_metadata`. The title must contain text. Authors, year, type and rights are optional; a local type can be supplied as `resource_type`.
+- Each deposit requires the target URL, raw Level-2 content, a depositor-defined schema identifier (up to 50 characters), and a MIME type. The minter keeps the original content as supplied and normalizes the MIME type to its lowercase base (up to 255 characters).
+- Blank titles, targets, originals, schema identifiers or base MIME types return HTTP 422 before staging. The same ARK can receive the corrected deposit.
 - If an ARK exists on-chain but not locally, the minter can import it into the local DB before staging an update.
 - The import path now validates that the blockchain owner matches the authority making the request.
 
@@ -785,6 +785,7 @@ In that mode:
   chain worker can publish `level1_cid` independently
 - the resolver must use a Store reader that can retrieve the metadata CIDs; it may be a separate Store instance
 - `L1.original_metadata` carries the Level-2 `schema`, `media_type`, and internal `cid`
+- Depositors choose the schema identifier (1–50 characters, with at least one non-whitespace character). Minter stores the submitted text as UTF-8. Bibliographic crosswalks are offered independently by the Resolver.
 
 ## Configuration
 

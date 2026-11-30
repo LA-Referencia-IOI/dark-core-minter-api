@@ -122,6 +122,33 @@ def test_update_metadata_publish(client, mock_corelib):
     mock_corelib.create_ark.assert_not_called()
 
 
+def test_unknown_schema_deposit_preserves_content_and_enforces_storage_limit(client, test_db):
+    from app.database.models import ARKMetadata
+
+    reservation = client.post("/api/v1/arks", json={"authority_id": "test-uuid", "naan": "12345"})
+    assert reservation.status_code == 201
+    path = "/api/v1/arks/" + reservation.json()["ark"]
+    schema = "example:archive:v1:".ljust(50, "x")
+    content = "\ufeff<record>São · العربية · 日本語</record>\r\n"
+    payload = {
+        "authority_id": "test-uuid", "target": "https://example.org/archive",
+        "minimal_metadata": {"title": "Archive", "authors": ["Editor"], "year": 2026},
+        "original_metadata": content, "metadata_schema": schema,
+        "metadata_media_type": "application/vnd.example.archive+xml",
+    }
+    for invalid in ("", "  ", schema + "x"):
+        assert client.put(path, json={**payload, "metadata_schema": invalid}).status_code == 422
+    assert test_db.query(ARKMetadata).count() == 0
+    deposited = client.put(path, json=payload)
+    assert deposited.status_code == 200, deposited.text
+    metadata = test_db.query(ARKMetadata).one()
+    assert metadata.original_schema == schema
+    assert metadata.original_content.encode("utf-8") == content.encode("utf-8")
+    assert metadata.level1_json["original_metadata"] == {
+        "schema": schema, "media_type": payload["metadata_media_type"], "cid": None,
+    }
+
+
 def test_update_rejects_legacy_level1_metadata_field(client):
     """Legacy level1_metadata field should be rejected; use minimal_metadata."""
     reserve_response = client.post(

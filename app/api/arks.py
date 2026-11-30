@@ -8,6 +8,7 @@ import json
 import logging
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Path
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
@@ -563,8 +564,8 @@ def _reconcile_local_owner(client, db, repo, record, authority_id, naan, name, a
     "/{ark:path}",
     response_model=ARKResponse,
     response_model_exclude_none=True,
-    summary="Update Metadata & Move to DRAFT",
-    description="Submit metadata and target. Transitions RESERVED -> DRAFT (ready for publication).",
+    summary="Stage ARK metadata",
+    description="Stage the target and metadata for initial publication or an update.",
 )
 async def update_ark_metadata(
     request: UpdateARKMetadataRequest,
@@ -572,15 +573,8 @@ async def update_ark_metadata(
     identity: dict = Depends(require_mutation_identity),
     corelib_client: DARKCoreClient = Depends(get_corelib_client),
     db: Session = Depends(get_locked_ark_db),
-    storage: MetadataStorage = Depends(get_metadata_storage),
 ) -> ARKResponse:
-    """
-    Update metadata and transition to DRAFT state.
-    
-    Stores metadata content immediately via storage backend.
-    Does NOT publish to blockchain. That happens in a separate background process.
-    """
-    del storage
+    """Commit L1 and L2 in PostgreSQL for the asynchronous publication workers."""
     authority_id = enforce_authority_match(identity, request.authority_id)
 
     # Parse ARK using repository helper
@@ -670,26 +664,17 @@ async def update_ark_metadata(
     if db_ark.state == ARKState.UPDATE:
         raise HTTPException(status_code=409, detail="ARK already has pending update")
     
-    # 5. Validate minimal metadata schema (Level 1)
-    # request.minimal_metadata is a dict validated against Level1Metadata.
+    # The worker fills in the CID after it has persisted L2.
     try:
-        # Auto-fill system fields that the client shouldn't strictly need to provide
-        l1_data = request.minimal_metadata.copy()
-        
-        # Ensure ark matches the URL path
-        l1_data["ark"] = ark
-        
-        # Set original_metadata reference (CID is null until worker processes it)
-        l1_data["original_metadata"] = {
-            "schema": request.metadata_schema,
-            "media_type": request.metadata_media_type.split(";", 1)[0].strip().lower(),
-            "cid": None
-        }
-        
-        # Validate
-        l1_model = Level1Metadata(**l1_data)
-        
-    except Exception as e:
+        l1_model = Level1Metadata.model_validate({
+            **request.minimal_metadata,
+            "ark": ark,
+            "original_metadata": {
+                "schema": request.metadata_schema,
+                "media_type": request.metadata_media_type,
+            },
+        })
+    except ValidationError as e:
         logger.error(f"Level 1 metadata validation failed: {e}")
         raise HTTPException(
             status_code=422,
@@ -700,13 +685,12 @@ async def update_ark_metadata(
     # We do NOT store to IPFS here. The worker will do that.
     level1_json = l1_model.model_dump(mode="json", by_alias=True)
     try:
-        original_media_type = request.metadata_media_type.split(";", 1)[0].strip().lower()
         db_metadata = ark_repo.create_or_update_metadata(
             ark_record_id=db_ark.id,
             level1_json=level1_json,
             original_content=request.original_metadata,
             original_schema=request.metadata_schema,
-            original_media_type=original_media_type,
+            original_media_type=request.metadata_media_type,
         )
     except Exception as e:
         logger.error(f"Failed to store metadata in DB for {ark}: {e}")

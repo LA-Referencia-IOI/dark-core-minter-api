@@ -294,6 +294,64 @@ def test_update_ark_to_draft(client, test_db, mock_corelib):
     assert db_meta.original_cid is None
 
 
+@pytest.mark.parametrize(("initial_state", "staged_state"), [
+    (ARKState.RESERVED, ARKState.DRAFT),
+    (ARKState.PUBLISHED, ARKState.UPDATE),
+])
+def test_invalid_deposit_can_be_corrected_before_staging(client, test_db, initial_state, staged_state):
+    from app.repositories import ARKRepository
+
+    repo = ARKRepository(test_db)
+    item = {"naan": "12345", "name": _expected_name("12345", 43), "authority_id": "test-uuid"}
+    if initial_state == ARKState.RESERVED:
+        record = repo.create_reserved(**item)
+    else:
+        record = repo.create_published_import(**item, target="https://example.org/previous")
+        test_db.add(ARKMetadata(
+            ark_record_id=record.id, level1_json={"title": "Previous"},
+            original_content="<previous/>", original_schema="dc", original_media_type="application/xml",
+        ))
+    test_db.commit()
+    initial_processing = (record.processing_stage, record.processing_status)
+    path = f"/api/v1/arks/{record.ark}"
+    content = " \r\n<record>Título</record>\r\n"
+    payload = _build_update_payload(
+        original_metadata=content, metadata_schema="local:xoai",
+        metadata_media_type=" Application/XML ; charset=UTF-8",
+    )
+    payload["minimal_metadata"] = {"title": "Título"}
+
+    invalid_values = (
+        ("minimal_metadata", {}), ("minimal_metadata", {"title": " \t\n"}),
+        ("target", " \t"), ("original_metadata", ""), ("original_metadata", "\r\n"),
+        ("metadata_schema", "  "), ("metadata_media_type", "; charset=UTF-8"),
+        ("metadata_media_type", " "), ("metadata_media_type", "text/" + "x" * 251),
+    )
+    for field, value in invalid_values:
+        response = client.put(path, json={**payload, field: value})
+        assert response.status_code == 422, (field, response.text)
+        test_db.refresh(record)
+        assert record.state == initial_state
+        assert (record.processing_stage, record.processing_status) == initial_processing
+        previous = repo.get_metadata_by_ark_id(record.id)
+        if initial_state == ARKState.PUBLISHED:
+            assert previous.level1_json == {"title": "Previous"}
+            assert previous.original_content == "<previous/>"
+            assert record.target == "https://example.org/previous"
+        else:
+            assert previous is None
+
+    response = client.put(path, json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == staged_state
+    metadata = repo.get_metadata_by_ark_id(record.id)
+    assert metadata.original_content == content
+    assert metadata.original_media_type == "application/xml"
+    assert metadata.level1_json["original_metadata"] == {
+        "schema": "local:xoai", "media_type": "application/xml", "cid": None,
+    }
+
+
 def test_update_ark_in_draft_is_rejected_without_overwrite(client, test_db, mock_corelib):
     """Updating an ARK already in DRAFT should not overwrite pending payload."""
     mock_corelib.is_authorized_for_naan.return_value = True

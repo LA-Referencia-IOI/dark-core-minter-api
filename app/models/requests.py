@@ -4,7 +4,7 @@ Request models for dARK Core API.
 Pydantic models for validating incoming API requests.
 """
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 
@@ -92,24 +92,42 @@ class UpdateARKMetadataRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     
     authority_id: str = Field(..., description="Authority UUID")
-    target: str = Field(..., description="Target URL for resolution")
+    target: str = Field(..., pattern=r"\S", description="Target URL for resolution")
     
     # Minimal metadata — client-provided minimal JSON (Level 1)
     minimal_metadata: dict = Field(
         ...,
-        description="Minimal metadata extracted from original record (validated against Level1Metadata schema)",
+        description="Bibliographic Level-1 metadata. A nonblank title is required.",
     )
     
     # Level 2 — client-provided original metadata
     original_metadata: str = Field(
         ...,
+        pattern=r"\S",
         description="Raw content of the original metadata record (XML/JSON/Text)"
     )
     metadata_schema: str = Field(
         ...,
-        description="Schema type of the original metadata (dublin_core, datacite, etc.)"
+        min_length=1, max_length=50, pattern=r"\S",
+        description="Depositor-defined schema identifier, including local profiles (up to 50 characters)."
     )
     metadata_media_type: str = Field(
         ...,
         description="MIME type for the original metadata (application/xml, application/json, etc.)",
     )
+
+    @field_validator("minimal_metadata")
+    @classmethod
+    def require_deposit_title(cls, value: dict) -> dict:
+        title = value.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("minimal_metadata.title must contain a title")
+        return value
+
+    @field_validator("metadata_media_type")
+    @classmethod
+    def normalize_media_type(cls, value: str) -> str:
+        media_type = value.partition(";")[0].strip().lower()
+        if not media_type or len(media_type) > 255:
+            raise ValueError("MIME type before parameters must contain 1 to 255 characters")
+        return media_type
