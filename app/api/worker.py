@@ -100,6 +100,9 @@ def _process(record, cfg: dict[str, Any], now: datetime, stale_after: int) -> di
             "repaired": record.last_reconciliation_repaired or 0,
             "transient_deferred": record.last_reconciliation_failed or 0,
         })
+    elif cfg.get("kind") == "metadata":
+        # The persisted counters cover committed attempts; skipped ARKs are excluded.
+        last_cycle["waiting"] = max(0, last_cycle["observed"] - last_cycle["advanced"] - last_cycle["failed"])
     no_progress_cycles = int(getattr(record, "consecutive_no_progress_cycles", 0) or 0)
     return {
         "enabled": True, "alive": True,

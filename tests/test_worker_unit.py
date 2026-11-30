@@ -76,6 +76,47 @@ def test_chain_reconciliation_requires_exact_target_and_level1_cid():
     assert not worker._chain_matches("12345", "2000000x", "https://example.org/other", "bafy-l1")
 
 
+@pytest.mark.parametrize("retryable", [True, False])
+def test_metadata_metrics_follow_committed_error_policy(test_db_engine, monkeypatch, retryable, caplog):
+    from sqlalchemy.orm import Session
+    from app.database.models import ARKMetadata, ARKRecord, ProcessingErrorCodeModel
+    from app.models.processing import ProcessingStatus
+    from app.workers import publisher
+
+    code = int(ProcessingErrorCode.STORAGE_INVALID_RESPONSE)
+    with Session(test_db_engine) as db:
+        db.merge(ProcessingErrorCodeModel(id=code, code="storage_invalid_response",
+                                          retryable=retryable, description="Invalid response"))
+        record = ARKRecord(naan="12345", name="metrics", authority_id="authority", state="D",
+                           processing_stage=int(ProcessingStage.METADATA),
+                           processing_status=int(ProcessingStatus.READY))
+        db.add(record)
+        db.flush()
+        db.add(ARKMetadata(ark_record_id=record.id, original_schema="dc",
+                           original_content="text", original_media_type="text/plain"))
+        db.commit()
+
+    storage = Mock()
+    storage.store_document.side_effect = ValueError("missing CID")
+    monkeypatch.setattr(publisher, "acquire_ark_lock", lambda _: Session(test_db_engine))
+    worker = publisher.MetadataPersistenceWorker(storage)
+    assert not worker.persist_single_ark("ark:12345/metrics")
+    assert not worker.persist_single_ark("ark:12345/metrics")  # Already waiting or failed.
+    with Session(test_db_engine) as db:
+        stored = db.query(ARKRecord).filter_by(name="metrics").one()
+        status = ProcessingStatus.WAITING if retryable else ProcessingStatus.FAILED
+        assert stored.processing_status == status
+        diagnostics = [r.getMessage() for r in caplog.records if r.msg.startswith("metadata_attempt ")]
+        assert len(diagnostics) == 1
+        assert "ark=ark:12345/metrics attempt_id=" in diagnostics[0]
+        assert f"step=L2 result={status.name}" in diagnostics[0]
+        assert f"next_action_at_utc={stored.next_action_at}" in diagnostics[0]
+    assert worker.stats["total_processed"] == 1
+    assert worker.stats["total_skipped"] == 1
+    assert worker.stats["total_deferred"] == int(retryable)
+    assert worker.stats["total_failed"] == worker.stats["total_permanent_failures"] == int(not retryable)
+
+
 def test_chain_page_reads_signing_inputs_in_one_query(test_db_engine):
     from sqlalchemy import event
     from sqlalchemy.orm import Session

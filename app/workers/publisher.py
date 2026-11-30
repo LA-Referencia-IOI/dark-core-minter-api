@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from math import ceil
 from time import monotonic
 from typing import Any, Optional
+from uuid import uuid4
 
 import httpx
 
@@ -153,12 +154,17 @@ class MetadataPersistenceWorker(_Stats):
         self.max_retries = max(int(max_retries), 1)
         self.backoff_base = float(backoff_base)
         self._init_stats()
+        self.stats["total_skipped"] = 0
 
-    def _persist(self, ark: str) -> bool:
+    def _persist(self, ark: str) -> tuple[ProcessingStatus, str | None] | None:
         with acquire_ark_lock(ark) as db:
             if db is None:
-                return False
+                return None
             repo = ARKRepository(db)
+            step = "load"
+            # Transient deferrals do not increment the SQL retry counter.
+            attempt_id = uuid4().hex
+            started = monotonic()
             try:
                 record = repo.get_by_ark(ark)
                 if (
@@ -167,7 +173,7 @@ class MetadataPersistenceWorker(_Stats):
                     or record.processing_stage != int(ProcessingStage.METADATA)
                     or not _ready_for_processing(record, _now())
                 ):
-                    return False
+                    return None
                 metadata = repo.get_metadata_by_ark_id(record.id)
                 if metadata is None:
                     raise ValueError("metadata record is missing")
@@ -176,6 +182,8 @@ class MetadataPersistenceWorker(_Stats):
                 db.commit()
                 level2_cid = metadata.original_cid
                 if level2_cid is None:
+                    step = "L2"
+                    started = monotonic()
                     if metadata.original_content is None or not metadata.original_media_type:
                         raise ValueError("Level 2 payload and media type are required")
                     level2_cid = self.service.store_level2(
@@ -183,14 +191,25 @@ class MetadataPersistenceWorker(_Stats):
                         metadata.original_media_type,
                         metadata.original_schema,
                     )
+                    logger.info(
+                        "metadata_store ark=%s attempt_id=%s step=%s result=accepted elapsed_ms=%.0f",
+                        ark, attempt_id, step, (monotonic() - started) * 1000,
+                    )
                 level1_cid = metadata.level1_cid
                 if level1_cid is None:
+                    step = "L1"
+                    started = monotonic()
                     if metadata.level1_json is None:
                         raise ValueError("Level 1 metadata JSON is required")
                     _, level1_cid = self.service.store_level1_with_level2_reference(
                         metadata.level1_json, level2_cid
                     )
-
+                    logger.info(
+                        "metadata_store ark=%s attempt_id=%s step=%s result=accepted elapsed_ms=%.0f",
+                        ark, attempt_id, step, (monotonic() - started) * 1000,
+                    )
+                step = "commit"
+                started = monotonic()
                 current = db.query(ARKRecord).filter_by(id=record.id).with_for_update().one()
                 current_metadata = repo.get_metadata_by_ark_id(current.id)
                 if current_metadata is None:
@@ -211,29 +230,55 @@ class MetadataPersistenceWorker(_Stats):
                 current.processing_error_code = None
                 current.processing_error_detail = None
                 db.commit()
-                return True
+                logger.info("metadata_ready ark=%s attempt_id=%s", ark, attempt_id)
+                return ProcessingStatus.READY, None
             except Exception as exc:
+                elapsed_ms = (monotonic() - started) * 1000
                 db.rollback()
-                message = f"metadata persistence failed: {exc}"
+                message = f"metadata persistence failed at {step} (attempt_id={attempt_id}): {exc}"
                 if _is_infrastructure_error(exc):
-                    repo.defer_processing_retry(
+                    record = repo.defer_processing_retry(
                         ark, message, int(ProcessingErrorCode.STORAGE_UNAVAILABLE)
                     )
-                    self.stats["total_deferred"] += 1
                 else:
-                    repo.mark_processing_failed(
+                    record = repo.mark_processing_failed(
                         ark,
                         message,
                         int(ProcessingErrorCode.STORAGE_INVALID_RESPONSE),
                         is_permanent=True,
                     )
-                    self.stats["total_permanent_failures"] += 1
+                # The SQL error catalogue decides whether the attempt is retryable.
+                status = ProcessingStatus(record.processing_status)
+                next_action = record.next_action_at
                 db.commit()
-                self._error(ark, message)
-                return False
+                logger.warning(
+                    "metadata_attempt ark=%s attempt_id=%s step=%s result=%s elapsed_ms=%.0f "
+                    "exception=%s cause=%s next_action_at_utc=%s",
+                    ark, attempt_id, step, status.name, elapsed_ms, type(exc).__name__,
+                    type(exc.__cause__).__name__ if exc.__cause__ else None, next_action,
+                )
+                return status, message
+
+    def _record_attempt(self, ark: str, result: tuple[ProcessingStatus, str | None] | None) -> bool:
+        if result is None:
+            self.stats["total_skipped"] += 1
+            return False
+        status, message = result
+        if message:
+            self._error(ark, message)
+        self.stats["total_processed"] += 1
+        if status == ProcessingStatus.READY:
+            self.stats["total_succeeded"] += 1
+            return True
+        if status == ProcessingStatus.WAITING:
+            self.stats["total_deferred"] += 1
+        elif status == ProcessingStatus.FAILED:
+            self.stats["total_failed"] += 1
+            self.stats["total_permanent_failures"] += 1
+        return False
 
     def persist_single_ark(self, ark_id: str) -> bool:
-        return self._persist(ark_id)
+        return self._record_attempt(ark_id, self._persist(ark_id))
 
     def run_publish_cycle(self, effective_concurrency: Optional[int] = None) -> None:
         started, before = self._start()
@@ -251,9 +296,9 @@ class MetadataPersistenceWorker(_Stats):
         concurrency = max(1, min(int(effective_concurrency or self.concurrency), self.concurrency))
         self.stats["last_effective_concurrency"] = concurrency
         with ThreadPoolExecutor(max_workers=concurrency) as executor:
-            for future in as_completed([executor.submit(self._persist, ark) for ark in arks]):
-                self.stats["total_processed"] += 1
-                self.stats["total_succeeded" if future.result() else "total_failed"] += 1
+            attempts = {executor.submit(self._persist, ark): ark for ark in arks}
+            for future in as_completed(attempts):
+                self._record_attempt(attempts[future], future.result())
         self._finish(started, before)
 
 

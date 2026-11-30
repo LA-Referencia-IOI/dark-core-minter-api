@@ -285,6 +285,28 @@ sequenceDiagram
     end
 ```
 
+#### Diagnosing a retry between L2 and L1
+
+Both CIDs and the transition to `AVAILABILITY` commit in one SQL transaction.
+With INFO logging, filter by ARK and group events by `attempt_id`. Each accepted
+Store call records the level and its elapsed milliseconds. `metadata_ready`
+marks the SQL commit. On a handled error, `metadata_attempt` records the step,
+exception and cause types, elapsed time at that step, committed status and next
+UTC action time. The same attempt ID appears in the ARK's SQL error detail
+until the next successful transition clears it.
+
+| Interruption with both CIDs initially absent | Evidence before the retry | Store requests across both attempts |
+| --- | --- | --- |
+| Worker exits after L2 succeeds, before sending L1 | L2 acceptance in the log. SQL still has a ready metadata record and neither CID. | L2, then L2 and L1 after restart |
+| L1 returns HTTP 503 after L2 succeeds | SQL records `WAITING`, `STORAGE_UNAVAILABLE` and a retry time. The retry budget is preserved. | L2 and L1, then the same two payloads when due |
+
+In both cases the worker sends the same L2 bytes for an unchanged record and
+embeds the returned L2 CID in L1. Content durability is checked in the next
+stage. In `GET /api/v1/worker/status`, the metadata worker's last cycle counts
+committed attempts as advanced, waiting or failed. A skipped ARK contributes
+nothing to those counts. Reproduce both interruptions locally with
+`pytest tests/test_store_write_retry.py -k retry_after_l2_acceptance`.
+
 ### Replication Reconciliation Cycle
 
 ```mermaid
