@@ -237,3 +237,95 @@ def test_pin_everywhere_observes_one_for_publication_and_two_for_durability(test
     with Session(test_db_engine) as db:
         assert db.get(ARKRecord, record_id).processing_stage == int(ProcessingStage.COMPLETE)
     worker.storage.ensure_replication.assert_not_called()
+
+
+@pytest.mark.parametrize("target", [2, 3])
+def test_idle_sweep_preserves_turn_on_miss_and_finishes_on_confirmation(test_db_engine, monkeypatch, target):
+    from datetime import timedelta
+    from sqlalchemy.orm import Session
+    from app.database.models import ARKMetadata, ARKRecord
+    from app.models.processing import ProcessingStatus, ProcessingWaitReason
+    from app.workers import publisher
+
+    monkeypatch.setattr(publisher, "acquire_ark_lock", lambda _: Session(test_db_engine))
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: lambda: Session(test_db_engine))
+    worker = ReplicationReconciliationWorker(Mock(), target_replicas=target)
+    worker._sweep_interval = 30
+    clock = [100.0]
+    monkeypatch.setattr(publisher, "monotonic", lambda: clock[0])
+    scheduled = publisher._now() + timedelta(hours=1)
+    with Session(test_db_engine) as db:
+        r = ARKRecord(naan="12345", name="idle", state="P", authority_id="a",
+                      processing_stage=int(ProcessingStage.REPLICATION), processing_status=int(ProcessingStatus.WAITING),
+                      processing_wait_reason=int(ProcessingWaitReason.REPLICA_TARGET), next_action_at=scheduled)
+        db.add(r)
+        db.flush()
+        key = r.id
+        db.add(ARKMetadata(ark_record_id=key, level1_cid="one", original_cid="two", original_content="kept",
+                           original_schema="dc", replication_observation_count=4))
+        db.commit()
+    worker.storage.get_replication_statuses.return_value = {
+        "one": SimpleNamespace(total_replicas=target, status="pinned"),
+        "two": SimpleNamespace(total_replicas=1, status="pinned"),
+    }
+    worker.run_publish_cycle()
+    with Session(test_db_engine) as db:
+        assert db.get(ARKRecord, key).next_action_at == scheduled
+        m = db.query(ARKMetadata).filter_by(ark_record_id=key).one()
+        assert (m.original_content, m.replication_observation_count) == ("kept", 4)
+    clock[0] += 10
+    worker.run_publish_cycle()
+    assert worker.storage.get_replication_statuses.call_count == 1
+    clock[0] += 20
+    worker.storage.get_replication_statuses.return_value["two"].total_replicas = target
+    worker.run_publish_cycle()
+    assert worker._next_sweep == clock[0]
+    clock[0] += worker.maintenance_cycle_seconds
+    worker.run_publish_cycle()  # Empty queue uses the slower interval.
+    assert worker._next_sweep == clock[0] + 30
+    assert worker.stats["idle_sweep_completed"] == 1
+    assert worker.storage.get_replication_statuses.call_count == 2
+    worker.storage.ensure_replication.assert_not_called()
+
+
+def test_idle_sweep_cursor_rotates_on_missing_status_and_yields_to_due_work(test_db_engine, monkeypatch):
+    from datetime import timedelta
+    from sqlalchemy.orm import Session
+    from app.database.models import ARKMetadata, ARKRecord
+    from app.models.processing import ProcessingStatus, ProcessingWaitReason
+    from app.workers import publisher
+
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: lambda: Session(test_db_engine))
+    worker = ReplicationReconciliationWorker(Mock(), page_size=1)
+    worker._sweep_interval = 30
+    scheduled = publisher._now() + timedelta(minutes=10)
+    with Session(test_db_engine) as db:
+        for number in range(3):
+            record = ARKRecord(naan="12345", name=str(number), authority_id="a", state="P",
+                               processing_stage=ProcessingStage.REPLICATION, processing_status=ProcessingStatus.WAITING,
+                               processing_wait_reason=ProcessingWaitReason.REPLICA_TARGET, next_action_at=scheduled)
+            db.add(record)
+            db.flush()
+            db.add(ARKMetadata(ark_record_id=record.id, level1_cid=f"a{number}", original_cid=f"b{number}", original_schema="dc"))
+        db.commit()
+    worker.storage.get_replication_statuses.side_effect = [TimeoutError(), {}, {}]
+    for _ in range(3):
+        worker._next_sweep = worker._next_maintenance_poll = 0
+        worker.run_publish_cycle()
+        assert worker._next_sweep > publisher.monotonic() + 29
+    assert [call.args[0] for call in worker.storage.get_replication_statuses.call_args_list] == [
+        ["a0", "b0"], ["a1", "b1"], ["a2", "b2"]
+    ]
+    with Session(test_db_engine) as db:
+        assert all(row.next_action_at == scheduled for row in db.query(ARKRecord))
+        row = db.query(ARKRecord).filter_by(name="1").one()
+        row.next_action_at = publisher._now() - timedelta(seconds=1)
+        db.commit()
+    worker._next_sweep = worker._next_maintenance_poll = 0
+    monkeypatch.setattr(worker, "_idle_sweep", lambda _: pytest.fail("due work takes precedence"))
+    monkeypatch.setattr(worker, "_reconcile", lambda *args: {"checked": 1})
+    worker.pin_everywhere = True
+    worker.storage.get_replication_statuses.side_effect = None
+    worker.storage.get_replication_statuses.return_value = {}
+    worker.run_publish_cycle()
+    assert worker.storage.get_replication_statuses.call_args.args[0] == ["a1", "b1"]

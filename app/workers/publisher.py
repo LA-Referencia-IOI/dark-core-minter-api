@@ -307,6 +307,9 @@ class ReplicationReconciliationWorker(_Stats):
         self.publish_after = max(int(publish_after_replicas), 1)
         self.pin_everywhere = pin_everywhere
         self.target_replicas = max(int(target_replicas), self.publish_after)
+        self._sweep_interval = get_settings().replication_idle_sweep_interval_seconds
+        self._sweep_cursor: tuple[datetime, int] | None = None
+        self._next_sweep = 0.0
         self.status_batch_size = min(max(int(status_batch_size), 1), 200)
         self.promotion_batch_size = min(max(int(promotion_batch_size), 1), 200)
         self.promotion_pressure_high_percent = min(max(int(promotion_pressure_high_percent), 1), 100)
@@ -320,6 +323,7 @@ class ReplicationReconciliationWorker(_Stats):
         self.idle_sleep_seconds = max(int(idle_sleep_seconds), 1)
         self._recent_statuses: dict[str, tuple[datetime, Any]] = {}
         self._init_stats()
+        self.stats.update(idle_sweep_batches=0, idle_sweep_cids=0, idle_sweep_completed=0)
 
     def _update_promotion_budget(self, pressure_percent: float) -> int:
         """Size the next durability promotion using only this cycle's sample."""
@@ -514,13 +518,7 @@ class ReplicationReconciliationWorker(_Stats):
                         current.processing_wait_reason = int(reason)
                         result["waiting"] += 1
                 elif replicas >= self.target_replicas:
-                    current_metadata.level1_json = None
-                    current_metadata.original_content = None
-                    current_metadata.payload_purged_at = _now()
-                    current.processing_stage = int(ProcessingStage.COMPLETE)
-                    current.processing_status = int(ProcessingStatus.DONE)
-                    current.next_action_at = None
-                    current.processing_wait_reason = int(ProcessingWaitReason.NONE)
+                    self._complete_durability(current, current_metadata)
                     result["purged"] = 1
                     result["advanced"] += 1
                 else:
@@ -559,6 +557,58 @@ class ReplicationReconciliationWorker(_Stats):
                 self._error(ark, f"replication reconciliation failed: {exc}")
                 return {**result, "failed": 1}
 
+    @staticmethod
+    def _complete_durability(current, current_metadata):
+        current_metadata.level1_json = None
+        current_metadata.original_content = None
+        current_metadata.payload_purged_at = _now()
+        current.processing_stage = int(ProcessingStage.COMPLETE)
+        current.processing_status = int(ProcessingStatus.DONE)
+        current.next_action_at = None
+        current.processing_wait_reason = int(ProcessingWaitReason.NONE)
+
+    def _idle_sweep(self, page) -> int:
+        cids = list(dict.fromkeys(cid for row, _ in page for cid in (row.level1_cid, row.level2_cid)))
+        self.stats["idle_sweep_batches"] += 1
+        self.stats["idle_sweep_cids"] += len(cids)
+        try:
+            observed = self.storage.get_replication_statuses(cids)
+        except Exception as exc:
+            rate_limited_warning(logger, "idle_sweep_status", "Idle observation failed: %s", exc)
+            return 0
+        completed = 0
+        for row, (scheduled, _) in page:
+            pair = [observed.get(cid) for cid in (row.level1_cid, row.level2_cid)]
+            if any(item is None or item.status == "unknown" or item.total_replicas < self.target_replicas
+                   for item in pair):
+                continue
+            with acquire_ark_lock(row.ark) as db:
+                if db is None:
+                    continue
+                # Store was queried outside the lock. Only finish the same pending check.
+                record = db.query(ARKRecord).filter_by(
+                    id=row.record_id, state=ARKState.PUBLISHED,
+                    processing_stage=ProcessingStage.REPLICATION,
+                    processing_status=ProcessingStatus.WAITING,
+                    processing_wait_reason=ProcessingWaitReason.REPLICA_TARGET,
+                    next_action_at=scheduled,
+                ).with_for_update().one_or_none()
+                if record is None or not get_settings().authority_is_assigned(record.authority_id):
+                    continue
+                meta = ARKRepository(db).get_metadata_by_ark_id(record.id)
+                if meta is None or (meta.level1_cid, meta.original_cid) != (row.level1_cid, row.level2_cid):
+                    continue
+                meta.level1_replica_count, meta.level2_replica_count = (item.total_replicas for item in pair)
+                meta.replication_checked_at = _now()
+                meta.replication_error_code = None
+                meta.replication_last_error = None
+                self._complete_durability(record, meta)
+                db.commit()
+                completed += 1
+                self.stats["idle_sweep_completed"] += 1
+
+        return completed
+
     def _maintenance_delay(self) -> int:
         return max(0, ceil(self._next_maintenance_poll - monotonic()))
 
@@ -586,7 +636,15 @@ class ReplicationReconciliationWorker(_Stats):
         db = SessionLocal()()
         try:
             repo = ARKRepository(db)
+            maintenance_due = self._maintenance_delay() == 0
             first, durability = self._select_page(repo)
+            sweep = None
+            if (maintenance_due and not first and not durability and self._sweep_interval
+                    and monotonic() >= self._next_sweep and self.status_batch_size >= 2):
+                limit = min(25, self.page_size, self.status_batch_size // 2)
+                sweep = repo.upcoming_durability(limit, self._sweep_cursor)
+                # Advance even on misses; the scheduled retry remains authoritative.
+                self._sweep_cursor = sweep[-1][1] if len(sweep) == limit else None
             # Observations share a page. Finite-policy promotion writes keep
             # their existing restriction to periods without critical work.
             promote = (
@@ -596,6 +654,10 @@ class ReplicationReconciliationWorker(_Stats):
             ark_cids = {r.ark: (r.level1_cid, r.level2_cid) for r in first + durability}
         finally:
             db.close()
+        if sweep is not None:
+            completed = self._idle_sweep(sweep) if sweep else 0
+            # A productive batch may continue at the next empty maintenance turn.
+            self._next_sweep = monotonic() + (0 if completed else self._sweep_interval)
         mode = "first_pin"
         if durability:
             mode = "mixed" if first else "maintenance"

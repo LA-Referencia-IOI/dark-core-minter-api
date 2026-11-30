@@ -698,3 +698,24 @@ allocated CID is not promoted again merely because it remains `remote`,
 `queued`, or `pinning`; it is observed on the configured 5 minute, 15 minute,
 and hourly cadence. Runtime persistence is limited to four aggregate metrics
 per cycle and does not add promotion columns to ARK rows.
+
+### Idle durability observations
+
+The default, `REPLICATION_IDLE_SWEEP_INTERVAL_SECONDS=0`, disables early checks.
+For example, set it to `30` on the replication worker to use an empty maintenance
+turn to observe published ARKs waiting for their next durability check. Each
+batch uses one Store status request for up to 25 ARKs, bounded by the worker
+page size and CID batch size. Pages follow scheduled time and ARK record ID.
+
+When both CIDs reach the configured target, the worker takes the ARK lock,
+rechecks the CIDs and the pending check, and completes durability. A successful
+batch can continue on the next empty maintenance turn. After a miss, an empty
+page or a Store error, the worker waits the configured interval. An incomplete
+observation preserves the payload, the scheduled retry and its observation
+count. Due work always takes priority. The worker keeps separate in-memory
+counters for sweep batches, requested CIDs and early completions.
+
+The virtual-clock regression in `tests/test_idle_sweep_schedule.py` schedules
+a check at 300 seconds and makes the second L2 copy visible at 20 seconds.
+With a 30-second sweep, the worker confirms at 30 seconds after two requests
+to Store. With the default settings, it confirms at 300 seconds after one request.

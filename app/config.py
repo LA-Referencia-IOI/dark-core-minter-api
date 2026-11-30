@@ -115,6 +115,7 @@ class Settings(BaseSettings):
     # immediate, while maintenance leaves room for Cluster's asynchronous
     # pin tracker to complete the allocations it already accepted.
     replication_maintenance_cycle_seconds: int = 5
+    replication_idle_sweep_interval_seconds: int = 0
     replication_idle_sleep_seconds: int = 2
     replication_worker_runtime_name: str = "replication-reconciler"
     replication_publish_after_replicas: int = 1
@@ -236,6 +237,8 @@ class Settings(BaseSettings):
             raise ValueError("WORKER_MAX_IDLE_SLEEP_SECONDS must be at least 1")
         if self.replication_maintenance_cycle_seconds < 1:
             raise ValueError("REPLICATION_MAINTENANCE_CYCLE_SECONDS must be at least 1")
+        if self.replication_idle_sweep_interval_seconds < 0:
+            raise ValueError("REPLICATION_IDLE_SWEEP_INTERVAL_SECONDS must be nonnegative")
         if self.replication_idle_sleep_seconds < 1:
             raise ValueError("REPLICATION_IDLE_SLEEP_SECONDS must be at least 1")
         if self.chain_worker_page_size < 1:

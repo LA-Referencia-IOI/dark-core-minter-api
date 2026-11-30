@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy import and_, func, or_, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.database.models import ARKRecord, ARKMetadata, ProcessingErrorCodeModel
 from app.models.processing import ProcessingStage, ProcessingStatus, ProcessingWaitReason
@@ -446,6 +446,38 @@ class ARKRepository:
         durability = query_for(int(ProcessingStage.REPLICATION), limit - len(availability))
         selected = availability + durability
         return selected[:limit]
+
+    def upcoming_durability(
+        self, limit: int, cursor: tuple[datetime, int] | None,
+    ) -> list[tuple[ReconciliationCandidate, tuple[datetime, int]]]:
+        """Page through future durability checks without loading retained payloads."""
+        due = ARKRecord.next_action_at
+        query = (
+            self.db.query(ARKRecord, ARKMetadata)
+            .join(ARKMetadata, ARKMetadata.ark_record_id == ARKRecord.id)
+            .options(
+                load_only(ARKRecord.naan, ARKRecord.name, due),
+                load_only(ARKMetadata.level1_cid, ARKMetadata.original_cid),
+            )
+            .filter(
+                ARKRecord.state == ARKState.PUBLISHED,
+                ARKRecord.processing_stage == int(ProcessingStage.REPLICATION),
+                ARKRecord.processing_status == int(ProcessingStatus.WAITING),
+                ARKRecord.processing_wait_reason == int(ProcessingWaitReason.REPLICA_TARGET),
+                due > _utc_now(),
+                ARKMetadata.level1_cid.isnot(None),
+                ARKMetadata.original_cid.isnot(None),
+            )
+        )
+        if cursor is not None:
+            when, key = cursor
+            query = query.filter(or_(due > when, and_(due == when, ARKRecord.id > key)))
+        rows = query.order_by(due, ARKRecord.id).limit(limit).all()
+        return [
+            (ReconciliationCandidate(record.ark, record.id, meta.level1_cid, meta.original_cid),
+             (record.next_action_at, record.id))
+            for record, meta in rows
+        ]
 
     def get_reconciliation_candidates(
         self, limit: int, stage: int
