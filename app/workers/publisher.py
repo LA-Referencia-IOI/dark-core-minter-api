@@ -180,6 +180,7 @@ class MetadataPersistenceWorker(_Stats):
 
                 # Keep the lock connection but finish the read transaction before I/O.
                 db.commit()
+                level1_cid = metadata.level1_cid
                 level2_cid = metadata.original_cid
                 if level2_cid is None:
                     step = "L2"
@@ -195,7 +196,12 @@ class MetadataPersistenceWorker(_Stats):
                         "metadata_store ark=%s attempt_id=%s step=%s result=accepted elapsed_ms=%.0f",
                         ark, attempt_id, step, (monotonic() - started) * 1000,
                     )
-                level1_cid = metadata.level1_cid
+                    if level1_cid is None:
+                        # Keep the advisory lock across this commit. If L1 already exists,
+                        # commit L2 with the stage transition so the ARK stays runnable.
+                        step = "checkpoint_l2"
+                        metadata.original_cid = level2_cid
+                        db.commit()
                 if level1_cid is None:
                     step = "L1"
                     started = monotonic()
@@ -235,6 +241,10 @@ class MetadataPersistenceWorker(_Stats):
             except Exception as exc:
                 elapsed_ms = (monotonic() - started) * 1000
                 db.rollback()
+                if step == "checkpoint_l2":
+                    # A database failure is not a Store rejection. On restart SQL
+                    # determines whether the interrupted commit actually took effect.
+                    raise
                 message = f"metadata persistence failed at {step} (attempt_id={attempt_id}): {exc}"
                 if _is_infrastructure_error(exc):
                     record = repo.defer_processing_retry(

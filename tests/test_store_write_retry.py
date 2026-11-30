@@ -7,6 +7,7 @@ from datetime import timedelta
 
 import httpx
 import pytest
+from sqlalchemy import event
 from sqlalchemy.orm import Session, sessionmaker
 
 from dark_core_lib.metadata import StoreApiMetadataStorage
@@ -149,7 +150,7 @@ def test_retry_after_l2_acceptance(cut, pending_ark, test_db_engine, monkeypatch
             assert record.ark == pending_ark
             assert record.processing_stage == ProcessingStage.METADATA
             assert record.processing_attempt_count == 0
-            assert metadata.original_cid is None and metadata.level1_cid is None
+            assert metadata.original_cid == "l2" and metadata.level1_cid is None
             if cut == "before_l1":
                 assert not failures
                 assert record.processing_status == ProcessingStatus.READY
@@ -172,19 +173,67 @@ def test_retry_after_l2_acceptance(cut, pending_ark, test_db_engine, monkeypatch
         restarted.run_publish_cycle()
         assert last_cycle(restarted) == (1, 1, 0, 0)
 
-    assert calls[-2] == calls[0] == b"source"
+    assert calls.count(b"source") == 1
+    assert calls[0] == b"source"
     if cut == "before_l1":
-        assert len(calls) == 3
+        assert len(calls) == 2
     else:
-        assert len(calls) == 4 and calls[1] == calls[3]
+        assert len(calls) == 3 and calls[1] == calls[2]
     events = [r.getMessage() for r in caplog.records if r.name == publisher.__name__]
     second_id = re.search(r"attempt_id=([0-9a-f]{32})", next(e for e in events if e.startswith("metadata_ready ")))[1]
     assert second_id != first_id
-    for step in ("L2", "L1"):
-        assert any(f"attempt_id={second_id} step={step} result=accepted" in e for e in events)
+    assert any(f"attempt_id={second_id} step=L1 result=accepted" in e for e in events)
+    assert not any("step=L2 result=accepted" in e for e in events)
     with sessions() as db:
         record = db.query(ARKRecord).one()
         metadata = db.query(ARKMetadata).one()
         assert (record.processing_stage, record.processing_status) == (ProcessingStage.AVAILABILITY, ProcessingStatus.READY)
         assert record.next_action_at is None and record.processing_error_code is None
         assert (metadata.original_cid, metadata.level1_cid) == ("l2", "l1")
+
+
+@pytest.mark.parametrize("existing_l1", [None, "l1"])
+def test_interrupted_l2_commit_keeps_ark_runnable(existing_l1, test_db_engine, pending_ark, monkeypatch):
+    sessions = sessionmaker(bind=test_db_engine)
+    with sessions.begin() as db:
+        db.query(ARKMetadata).one().level1_cid = existing_l1
+
+    def stop_before_commit(db):
+        if any(isinstance(row, ARKMetadata) and row.original_cid for row in db.dirty):
+            # With L1 already present there must be no intermediate commit that
+            # would leave two CIDs in METADATA and disappear from the work queue.
+            record = next((row for row in db.dirty if isinstance(row, ARKRecord)), None)
+            if existing_l1:
+                assert record is not None and record.processing_stage == ProcessingStage.AVAILABILITY
+            else:
+                assert record is None
+            raise SystemExit("uncommitted L2")
+
+    calls = []
+
+    def store(request):
+        calls.append(request.content)
+        return httpx.Response(200, json={"cid": "l2" if request.content == b"source" else "l1"})
+
+    monkeypatch.setattr(publisher, "acquire_ark_lock", lambda _: sessions())
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: sessions)
+    storage = StoreApiMetadataStorage("http://store.test")
+    storage.close()
+    with httpx.Client(transport=httpx.MockTransport(store)) as storage.client:
+        event.listen(sessions, "before_commit", stop_before_commit)
+        with pytest.raises(SystemExit, match="uncommitted L2"):
+            publisher.MetadataPersistenceWorker(storage).persist_single_ark(pending_ark)
+        event.remove(sessions, "before_commit", stop_before_commit)
+        with sessions() as db:
+            assert db.query(ARKMetadata).one().original_cid is None
+            assert db.query(ARKRecord).one().processing_stage == ProcessingStage.METADATA
+        retry = publisher.MetadataPersistenceWorker(storage)
+        retry.run_publish_cycle()
+        assert retry.stats["total_succeeded"] == 1
+
+    assert calls.count(b"source") == 2
+    assert len(calls) == (2 if existing_l1 else 3)
+    with sessions() as db:
+        metadata = db.query(ARKMetadata).one()
+        assert (metadata.original_cid, metadata.level1_cid) == ("l2", "l1")
+        assert db.query(ARKRecord).one().processing_stage == ProcessingStage.AVAILABILITY

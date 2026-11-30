@@ -222,6 +222,7 @@ sequenceDiagram
 
     MetadataWorker->>DB: claim ARKs pending metadata persistence
     MetadataWorker->>Store: store Level-2 metadata
+    MetadataWorker->>DB: checkpoint the accepted L2 CID while L1 is pending
     MetadataWorker->>Store: store Level-1 metadata with embedded L2 reference
     MetadataWorker->>DB: persist CIDs and retain local payloads
 
@@ -365,6 +366,7 @@ sequenceDiagram
         MetadataWorker->>DB: acquire advisory lock and recheck eligibility
         MetadataWorker->>Store: store Level-2 content
         Store-->>MetadataWorker: original_cid
+        MetadataWorker->>DB: checkpoint original_cid while L1 is pending
         MetadataWorker->>Store: store Level-1 JSON with schema + media_type + original_cid
         Store-->>MetadataWorker: level1_cid
         MetadataWorker->>Repo: persist CIDs, retain payloads, advance to AVAILABILITY/READY

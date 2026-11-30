@@ -14,6 +14,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.api import arks, worker as worker_api
+from app.config import get_settings
 from app.database import ark_locks
 from app.database.models import Base, ARKRecord, ARKMetadata
 from app.middleware.authority_lifecycle import get_authority_reader
@@ -278,7 +279,8 @@ def test_new_owner_archives_old_payload_transactionally(engine):
 
 def test_replication_unassigned_authority_returns_cycle_counters(engine, monkeypatch):
     seed(engine)
-    monkeypatch.setattr('app.workers.publisher.get_settings', lambda: SimpleNamespace(authority_is_assigned=lambda uuid: False))
+    settings = get_settings().model_copy(update={"minter_allowed_authority_ids": "another-authority"})
+    monkeypatch.setattr('app.workers.publisher.get_settings', lambda: settings)
     result = ReplicationReconciliationWorker(Mock())._reconcile(ARK)
     assert result['failed'] == 1
     with Session(engine) as db:

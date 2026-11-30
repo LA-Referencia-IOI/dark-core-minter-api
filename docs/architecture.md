@@ -278,6 +278,7 @@ sequenceDiagram
         Worker->>Repo: load record + metadata
         Worker->>Store: store Level-2
         Store-->>Worker: original_cid
+        Worker->>DB: commit original_cid while L1 is pending
         Worker->>Store: store Level-1 with embedded original_cid
         Store-->>Worker: level1_cid
         Worker->>Repo: update CIDs and advance to AVAILABILITY/READY
@@ -287,7 +288,8 @@ sequenceDiagram
 
 #### Diagnosing a retry between L2 and L1
 
-Both CIDs and the transition to `AVAILABILITY` commit in one SQL transaction.
+The worker commits the accepted L2 CID while L1 is pending. It keeps the ARK lock
+until it commits L1 and the transition to `AVAILABILITY`, or exits.
 With INFO logging, filter by ARK and group events by `attempt_id`. Each accepted
 Store call records the level and its elapsed milliseconds. `metadata_ready`
 marks the SQL commit. On a handled error, `metadata_attempt` records the step,
@@ -297,15 +299,29 @@ until the next successful transition clears it.
 
 | Interruption with both CIDs initially absent | Evidence before the retry | Store requests across both attempts |
 | --- | --- | --- |
-| Worker exits after L2 succeeds, before sending L1 | L2 acceptance in the log. SQL still has a ready metadata record and neither CID. | L2, then L2 and L1 after restart |
-| L1 returns HTTP 503 after L2 succeeds | SQL records `WAITING`, `STORAGE_UNAVAILABLE` and a retry time. The retry budget is preserved. | L2 and L1, then the same two payloads when due |
+| Worker exits after the L2 commit, before sending L1 | SQL contains the L2 CID. The ARK remains ready in the metadata stage. | L2, then only L1 after restart |
+| L1 returns HTTP 503 after L2 succeeds | SQL records `WAITING`, `STORAGE_UNAVAILABLE` and a retry time. The retry budget is preserved. | L2 and L1, then only L1 when due |
 
-In both cases the worker sends the same L2 bytes for an unchanged record and
-embeds the returned L2 CID in L1. Content durability is checked in the next
+A fresh worker uses the committed L2 CID when building L1. If the process
+dies between Store acceptance and the L2 commit, the next worker can resend
+the same L2 bytes. Staging new content clears both CIDs. Content durability is checked in the next
 stage. In `GET /api/v1/worker/status`, the metadata worker's last cycle counts
 committed attempts as advanced, waiting or failed. A skipped ARK contributes
 nothing to those counts. Reproduce both interruptions locally with
 `pytest tests/test_store_write_retry.py -k retry_after_l2_acceptance`.
+
+**Lab measurement (2026-11-30).** Four alternating pairs of 50 unique ARKs
+per run used four concurrent metadata writes, 4 KiB L2 documents, PostgreSQL
+15.20 with synchronous commits, and a writable Store backed by two IPFS
+Cluster peers. The baseline was Minter `045a086`. Both workers issued 100
+successful Store writes per batch. The median metadata batch took 323 ms on
+the baseline and 333 ms with checkpointing. Median throughput changed from
+154.9 to 150.0 ARKs/s and the median per-run p95 from 36.1 to 36.4 ms per ARK.
+SQL counts per batch changed from 100 to 150 UPDATEs and 200 to 250 commits,
+with 301 SELECTs in both variants. The extra commit took 1.63 ms at the
+median and 3.07 ms at p95 across 200 observations. These times end at
+`AVAILABILITY`. The run covered metadata writes only.
+[Per-run measurements](measurements/metadata-l2-checkpoint-20261130.json) include SQL counts and individual checkpoint timings.
 
 ### Replication Reconciliation Cycle
 
@@ -390,10 +406,10 @@ Reconcile is reserved for error handling. It is a verification step, not a mutat
 
 The ordering is intentional:
 
-1. store Level-2 raw payload
+1. store the Level-2 raw payload and checkpoint its CID while Level-1 is pending
 2. inject `original_metadata.cid` into Level-1 JSON
 3. store finalized Level-1 JSON
-4. persist both CIDs in PostgreSQL
+4. commit the Level-1 CID and move the ARK to availability verification
 5. observe both CIDs until they reach the publication threshold
 6. publish the Level-1 CID on-chain, then promote and observe the durability target
 7. purge local `level1_json` and `original_content` only after both targets are met
