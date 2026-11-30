@@ -1094,31 +1094,26 @@ class ChainPublisherWorker(_Stats):
         db = SessionLocal()()
         try:
             repo = ARKRepository(db)
-            records = repo.get_chain_pending_publish(
-                page_size, self.max_retries, self.backoff_base
-            )
             items = []
-            for record in records:
-                metadata = repo.get_metadata_by_ark_id(record.id)
-                if metadata is None or not metadata.level1_cid or not metadata.original_cid:
-                    continue
-                naan, name = parse_ark(record.ark)
+            for record in repo.get_chain_publication_inputs(page_size):
+                ark = f"ark:{record.naan}/{record.name}"
+                naan, name = parse_ark(ark)
                 action = "create" if record.state == ARKState.DRAFT else "update"
                 items.append(
                     {
-                        "ark": record.ark,
+                        "ark": ark,
                         "authority_id": record.authority_id,
                         "state": record.state,
                         "target": record.target,
-                        "cid": metadata.level1_cid,
+                        "cid": record.level1_cid,
                         "action": action,
                         "operation": ARKPublishOperation(
-                            ref=record.ark,
+                            ref=ark,
                             action=action,
                             naan=naan,
                             name=name,
                             url=record.target,
-                            cid=metadata.level1_cid,
+                            cid=record.level1_cid,
                         ),
                     }
                 )

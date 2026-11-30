@@ -76,6 +76,32 @@ def test_chain_reconciliation_requires_exact_target_and_level1_cid():
     assert not worker._chain_matches("12345", "2000000x", "https://example.org/other", "bafy-l1")
 
 
+def test_chain_page_reads_signing_inputs_in_one_query(test_db_engine):
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+    from app.database.models import ARKMetadata, ARKRecord
+    from app.models.processing import ProcessingStatus
+    from app.repositories.ark_repository import ARKRepository
+
+    with Session(test_db_engine) as db:
+        for i in range(50):
+            record = ARKRecord(naan="12345", name=str(i), authority_id="authority", state="D",
+                               processing_stage=int(ProcessingStage.CHAIN),
+                               processing_status=int(ProcessingStatus.READY))
+            db.add(record)
+            db.flush()
+            db.add(ARKMetadata(ark_record_id=record.id, original_schema="dc",
+                               level1_cid=f"l1-{i}", original_cid=f"l2-{i}"))
+        db.commit()
+        statements = []
+        event.listen(db.connection(), "before_cursor_execute",
+                     lambda conn, cursor, statement, *args: statements.append(statement))
+        rows = ARKRepository(db).get_chain_publication_inputs(50)
+        assert {row.level1_cid for row in rows} == {f"l1-{i}" for i in range(50)}
+        assert len(statements) == 1
+        assert "original_content" not in statements[0] and "level1_json" not in statements[0]
+
+
 def test_uncertain_pipeline_result_is_deferred_without_consuming_retry_budget():
     core = Mock()
     # The ARK was not created, so it is safe to retry it later.

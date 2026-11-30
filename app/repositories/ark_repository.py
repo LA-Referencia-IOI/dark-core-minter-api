@@ -581,14 +581,8 @@ class ARKRepository:
 
         return self._claim_ready_records(query, limit, max_retries, backoff_base)
 
-    def get_chain_pending_publish(
-        self,
-        limit: int = 10,
-        max_retries: int = 5,
-        backoff_base: float = 2.0,
-    ) -> List[ARKRecord]:
-        """Get DRAFT/UPDATE ARKs with persisted metadata ready for blockchain."""
-        query = (
+    def _chain_pending_query(self):
+        return (
             self.db.query(ARKRecord)
             .join(ARKMetadata, ARKMetadata.ark_record_id == ARKRecord.id)
             .filter(
@@ -596,10 +590,31 @@ class ARKRepository:
                 ARKRecord.processing_stage == int(ProcessingStage.CHAIN),
                 ARKMetadata.level1_cid.isnot(None),
                 ARKMetadata.original_cid.isnot(None),
+                _ready_for_processing_filter(_utc_now()),
             )
         )
 
-        return self._claim_ready_records(query, limit, max_retries, backoff_base)
+    def get_chain_pending_publish(
+        self,
+        limit: int = 10,
+        max_retries: int = 5,
+        backoff_base: float = 2.0,
+    ) -> List[ARKRecord]:
+        """Get DRAFT/UPDATE ARKs with persisted metadata ready for blockchain."""
+        return self._chain_pending_query().limit(limit).all()
+
+    def get_chain_publication_inputs(self, limit: int):
+        """Read a whole page of signing inputs without loading retained payloads."""
+        return (
+            self._chain_pending_query()
+            .with_entities(
+                ARKRecord.naan, ARKRecord.name, ARKRecord.state, ARKRecord.authority_id,
+                ARKRecord.target, ARKMetadata.level1_cid,
+            )
+            .filter(ARKMetadata.level1_cid != "", ARKMetadata.original_cid != "")
+            .limit(limit)
+            .all()
+        )
 
     def _claim_ready_records(
         self,
