@@ -13,6 +13,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+import httpx
+
 from app.config import get_settings
 
 from dark_core_lib import ARKPublishOperation, ARKPublishResult, DARKCoreClient
@@ -22,7 +24,7 @@ from dark_core_lib.exceptions import (
     AuthorizationError,
     ConnectionError as DarkConnectionError,
 )
-from dark_core_lib.metadata import MetadataService, MetadataStorage
+from dark_core_lib.metadata import MetadataService, MetadataStorage, StorageError
 
 from app.database.ark_locks import acquire_ark_lock
 from app.database.connection import SessionLocal
@@ -45,6 +47,13 @@ def _now() -> datetime:
 
 
 def _is_infrastructure_error(exc: Exception) -> bool:
+    if isinstance(exc, StorageError):
+        # Prefer the HTTP status to words in the response body.
+        cause = exc.__cause__
+        if isinstance(cause, httpx.HTTPStatusError):
+            return cause.response.status_code in (408, 429) or cause.response.is_server_error
+        if isinstance(cause, httpx.RequestError):
+            return True
     if isinstance(exc, (DarkConnectionError, TimeoutError, ConnectionError)):
         return True
     text = str(exc).lower()

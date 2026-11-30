@@ -3,7 +3,6 @@ Pytest configuration and fixtures.
 """
 
 import os
-import sys
 import tempfile
 import shutil
 import atexit
@@ -11,14 +10,6 @@ from pathlib import Path
 import pytest
 from unittest.mock import MagicMock, patch
 from dotenv import load_dotenv
-
-# Use lightweight stubs for dark_core_lib during tests to avoid
-# importing heavy web3 dependency graphs at collection time.
-_STUBS_DIR = Path(__file__).parent / "stubs"
-if _STUBS_DIR.exists():
-    sys.path.insert(0, str(_STUBS_DIR))
-    import dark_core_lib
-    dark_core_lib.__path__.append(str(Path(__file__).resolve().parents[2] / "dark-core-lib" / "dark_core_lib"))
 
 # Load component env if it exists (prefer deployed integration config).
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
