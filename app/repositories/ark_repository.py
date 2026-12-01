@@ -482,15 +482,17 @@ class ARKRepository:
     def get_reconciliation_candidates(
         self, limit: int, stage: int
     ) -> List[ReconciliationCandidate]:
-        """Return CIDs with the selector in one SQL query, not N+1 lookups."""
+        """Load candidate IDs and their two CIDs without fetching stored payloads."""
+        if limit <= 0:
+            return []
         now = _utc_now()
         due_order = ARKRecord.next_action_at.asc().nullsfirst()
         if stage == int(ProcessingStage.REPLICATION):
             # Newly published rows have no retry time. Order them by publication
             # time alongside due retries so a continuous inflow cannot bury either.
             due_order = func.coalesce(ARKRecord.next_action_at, ARKRecord.updated_at).asc()
-        rows = (
-            self.db.query(ARKRecord, ARKMetadata)
+        query = (
+            self.db.query(ARKRecord.naan, ARKRecord.name, ARKRecord.id, ARKMetadata.level1_cid, ARKMetadata.original_cid)
             .join(ARKMetadata, ARKMetadata.ark_record_id == ARKRecord.id)
             .filter(
                 ARKMetadata.level1_cid.isnot(None),
@@ -498,17 +500,25 @@ class ARKRepository:
                 _ready_for_processing_filter(now),
                 ARKRecord.processing_stage == int(stage),
             )
-            .order_by(
-                due_order,
-                ARKMetadata.replication_checked_at.asc().nullsfirst(),
-                ARKRecord.id.asc(),
-            )
-            .limit(limit)
-            .all()
         )
+        reserved = []
+        if stage == int(ProcessingStage.AVAILABILITY):
+            if limit == 1:
+                due_order = func.coalesce(ARKRecord.next_action_at, ARKRecord.updated_at).asc()
+            else:
+                # Reserve a tenth of each page for due retries. Empty slots
+                # immediately return to new work. Future retries stay ineligible.
+                reserved = query.filter(ARKRecord.next_action_at.isnot(None)).order_by(
+                    ARKRecord.next_action_at, ARKRecord.id
+                ).limit(max(1, limit // 10)).all()
+                if reserved:
+                    query = query.filter(ARKRecord.id.notin_([row.id for row in reserved]))
+        rows = query.order_by(
+            due_order, ARKMetadata.replication_checked_at.asc().nullsfirst(), ARKRecord.id.asc()
+        ).limit(limit - len(reserved)).all()
         return [
-            ReconciliationCandidate(record.ark, record.id, metadata.level1_cid, metadata.original_cid)
-            for record, metadata in rows
+            ReconciliationCandidate(f"ark:{row.naan}/{row.name}", row.id, row.level1_cid, row.original_cid)
+            for row in reserved + rows
         ]
 
     def has_critical_reconciliation_backlog(self) -> bool:

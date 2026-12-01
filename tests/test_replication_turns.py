@@ -141,3 +141,55 @@ def test_finite_promotion_waits_for_critical_work_and_uses_only_due_pins(test_db
     storage.ensure_replication.assert_called_once_with(
         ["durable-l1", "durable-l2"], 2, assigned_replicas={"durable-l1": 1, "durable-l2": 1},
     )
+
+
+def test_due_retries_get_turns_and_future_retries_keep_their_schedule(test_db_engine):
+    now = publisher._now()
+    with Session(test_db_engine) as db:
+        for i in range(25):
+            enqueue(db, f"fresh-{i}")
+        for i in range(5):
+            name = f"retry-{i}"
+            enqueue(db, name)
+            row = db.query(ARKRecord).filter_by(name=name).one()
+            row.processing_status = ProcessingStatus.WAITING
+            row.next_action_at = now + timedelta(minutes=i - 3)
+        db.commit()
+        repo = ark_repository.ARKRepository(db)
+        selected = repo.get_reconciliation_candidates(20, int(ProcessingStage.AVAILABILITY))
+        assert len({row.record_id for row in selected}) == 20
+        assert [row.ark for row in selected[:2]] == ["ark:12345/retry-0", "ark:12345/retry-1"]
+        assert all("/fresh-" in row.ark for row in selected[2:])
+
+
+@pytest.mark.parametrize("threshold", [1, 2])
+def test_shared_and_durability_cids_always_use_full_status(test_db_engine, monkeypatch, threshold):
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: lambda: Session(test_db_engine))
+    monkeypatch.setattr(publisher, "acquire_ark_lock", lambda _: Session(test_db_engine))
+    with Session(test_db_engine) as db:
+        enqueue(db, "fresh")
+        enqueue(db, "old", published=True)
+        db.flush()
+        db.query(ARKMetadata).update({ARKMetadata.original_cid: "shared"})
+        db.commit()
+
+    class Storage:
+        scope = None
+
+        def get_scoped_statuses(self, cids, *, first_copy_cids):
+            self.scope = set(first_copy_cids)
+            return self.get_replication_statuses(cids)
+
+        def get_replication_statuses(self, cids):
+            return {cid: SimpleNamespace(status="pinned", total_replicas=1) for cid in cids}
+
+    storage = Storage()
+    worker = publisher.ReplicationReconciliationWorker(
+        storage, concurrency=1, publish_after_replicas=threshold, target_replicas=2, pin_everywhere=True,
+    )
+    worker.run_publish_cycle()
+    assert storage.scope == ({"fresh-l1"} if threshold == 1 else None)
+    with Session(test_db_engine) as db:
+        assert db.query(ARKRecord).filter_by(name="old").one().processing_stage == ProcessingStage.REPLICATION
+        expected = ProcessingStage.CHAIN if threshold == 1 else ProcessingStage.AVAILABILITY
+        assert db.query(ARKRecord).filter_by(name="fresh").one().processing_stage == expected

@@ -439,7 +439,10 @@ class ReplicationReconciliationWorker(_Stats):
             self.durability_max_recheck_seconds,
         ))
 
-    def _reconcile(self, ark: str, observed_statuses: Optional[dict[str, Any]] = None) -> dict[str, int]:
+    def _reconcile(
+        self, ark: str, observed_statuses: Optional[dict[str, Any]] = None,
+        expected_stage: ProcessingStage | None = None,
+    ) -> dict[str, int]:
         result = {"checked": 1, "advanced": 0, "waiting": 0, "repaired": 0, "purged": 0, "failed": 0}
         with acquire_ark_lock(ark) as db:
             if db is None:
@@ -449,6 +452,7 @@ class ReplicationReconciliationWorker(_Stats):
                 record = repo.get_by_ark(ark)
                 if (
                     record is None
+                    or (expected_stage is not None and record.processing_stage != expected_stage)
                     or record.state not in (ARKState.DRAFT, ARKState.UPDATE, ARKState.PUBLISHED)
                     or record.processing_stage
                     not in (int(ProcessingStage.AVAILABILITY), int(ProcessingStage.REPLICATION))
@@ -721,13 +725,20 @@ class ReplicationReconciliationWorker(_Stats):
             "critical_backlog" if durability and not self.pin_everywhere and not promote else None
         )
         unique_cids = sorted({cid for pair in ark_cids.values() for cid in pair})
+        # A CID shared with durability must always get a full observation.
+        scoped_status = getattr(type(self.storage), "get_scoped_statuses", None)
+        first_copy = set()
+        if self.publish_after == 1 and scoped_status is not None:
+            full = {cid for row in durability for cid in ark_cids[row.ark]}
+            first_copy = set(unique_cids) - full
         observed: dict[str, Any] = {}
         observed_at = _now()
         # A CID can be shared by records selected in adjacent cycles. Avoid a
         # duplicate remote probe inside the two-second observation window.
         for cid in unique_cids:
             cached = self._recent_statuses.get(cid)
-            if cached and (observed_at - cached[0]).total_seconds() < 2:
+            if (cached and (observed_at - cached[0]).total_seconds() < 2
+                    and (cid not in first_copy or cached[1].total_replicas >= 1)):
                 observed[cid] = cached[1]
         pending_cids = [cid for cid in unique_cids if cid not in observed]
         batch_count = 0
@@ -735,9 +746,16 @@ class ReplicationReconciliationWorker(_Stats):
         for offset in range(0, len(pending_cids), self.status_batch_size):
             batch = pending_cids[offset:offset + self.status_batch_size]
             try:
-                fresh = self.storage.get_replication_statuses(batch)
+                local = [cid for cid in batch if cid in first_copy]
+                if local:
+                    fresh = self.storage.get_scoped_statuses(batch, first_copy_cids=local)
+                else:
+                    fresh = self.storage.get_replication_statuses(batch)
                 observed.update(fresh)
-                self._recent_statuses.update({cid: (_now(), status) for cid, status in fresh.items()})
+                # Never reuse a lower bound as a full durability observation.
+                self._recent_statuses.update(
+                    {cid: (_now(), status) for cid, status in fresh.items() if cid not in first_copy}
+                )
                 batch_count += 1
             except Exception as exc:
                 # Leave this batch absent so each affected ARK is deferred by
@@ -838,7 +856,11 @@ class ReplicationReconciliationWorker(_Stats):
         arks = list(ark_cids)
         totals = {"checked": 0, "advanced": 0, "waiting": 0, "repaired": 0, "purged": 0, "failed": 0}
         with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
-            for future in as_completed([executor.submit(self._reconcile, ark, observed) for ark in arks]):
+            # A row may have changed stages while Store was being queried.
+            tasks = [executor.submit(self._reconcile, row.ark, observed, stage)
+                     for rows, stage in ((first, ProcessingStage.AVAILABILITY), (durability, ProcessingStage.REPLICATION))
+                     for row in rows]
+            for future in as_completed(tasks):
                 for key, value in future.result().items():
                     totals[key] += value
         self.stats["total_processed"] += totals["checked"]

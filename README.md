@@ -551,6 +551,10 @@ Replication heartbeats also expose four bounded last-cycle aggregates:
 derived from the already-fetched Cluster batch and can reduce the durability
 budget from 100 to 50 or 20 without affecting first-pin priority.
 
+When publication requires one replica, the worker can request a first-copy observation for each of L1 and L2. Both CIDs need a confirmed pin to enter the chain queue. A CID also selected for a durability check in the same page receives a full observation. Durability and multi-copy publication always use the full Store status. A first-copy result is a lower bound and is never cached as a durability result.
+
+Availability reserves one tenth of each page (at least one slot for pages larger than one) for the oldest eligible retries. Unused slots go back to new work. With a one-record page, the oldest eligible timestamp wins. The schedule for a future retry remains in force.
+
 API mutations and metadata and replication attempts use the same PostgreSQL advisory lock per ARK. A physical connection remains checked out until unlock, across commits and rollbacks; PostgreSQL releases the lock when its connection terminates. The metadata and replication workers recheck eligibility under the lock and hold it through their per-ARK work. The chain pipeline selects and submits operations without holding these per-ARK locks, then acquires them to reconcile and apply individual results; the locks therefore do not exclude API activity for the duration of chain submission. Metadata updates, tombstones and manual rescue return `409 Conflict` when an ARK is busy. Updates require `PUBLISHED`; initial metadata submission still allows `RESERVED → DRAFT`. Clients should retry a busy response later; pending `DRAFT`/`UPDATE` records must finish their workflow before accepting another metadata update.
 
 The detailed `config.chain.worker_page_size` field shows the active chain transaction pipeline window because chain page size and core-lib pipeline size are intentionally the same value. Cycle counters describe only the latest observation round, not lifetime totals or queue size.
