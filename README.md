@@ -67,6 +67,10 @@ CIDs. First-pin work has priority. Once per maintenance interval, due
 durability checks use spare slots in the same page. When the page is full,
 one slot goes to durability. With a page of one, the next turn goes to a
 waiting first pin. Both queues share the same batched status requests.
+For a full page devoted to durability, the interval starts at selection when
+all checks succeed and at least one ARK reaches its target. Other ARKs in the
+page can still be waiting for replicas. Mixed or short pages, errors and pages
+with zero confirmations get a full interval after processing.
 A persisted per-ARK schedule avoids polling
 Cluster continuously: first pins use 15 s, 1 min and then 5 min; final
 durability uses 5 min, 15 min and then hourly.

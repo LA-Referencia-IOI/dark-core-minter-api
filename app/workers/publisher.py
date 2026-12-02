@@ -673,14 +673,14 @@ class ReplicationReconciliationWorker(_Stats):
 
     def _select_page(
         self, repo: ARKRepository
-    ) -> tuple[list[ReconciliationCandidate], list[ReconciliationCandidate]]:
+    ) -> tuple[list[ReconciliationCandidate], list[ReconciliationCandidate], bool]:
         first = repo.get_reconciliation_candidates(self.page_size, int(ProcessingStage.AVAILABILITY))
         if self._first_pin_owed and first:
             # With a single slot, give a displaced first pin the next turn.
             self._first_pin_owed = False
-            return first, []
+            return first, [], False
         if self._maintenance_delay():
-            return first, []
+            return first, [], False
 
         # Fill spare slots first. A full page yields one slot per interval.
         slots = max(1, self.page_size - len(first))
@@ -688,7 +688,8 @@ class ReplicationReconciliationWorker(_Stats):
         durability = repo.get_reconciliation_candidates(limit, int(ProcessingStage.REPLICATION))
         self._next_maintenance_poll = monotonic() + self.maintenance_cycle_seconds
         self._first_pin_owed = self.page_size == 1 and bool(first and durability)
-        return first[:self.page_size - len(durability)], durability
+        full_maintenance_page = not first and len(durability) == limit
+        return first[:self.page_size - len(durability)], durability, full_maintenance_page
 
     def run_publish_cycle(self) -> None:
         started, before = self._start()
@@ -696,7 +697,7 @@ class ReplicationReconciliationWorker(_Stats):
         try:
             repo = ARKRepository(db)
             maintenance_due = self._maintenance_delay() == 0
-            first, durability = self._select_page(repo)
+            first, durability, full_maintenance_page = self._select_page(repo)
             sweep = None
             if (maintenance_due and not first and not durability and self._sweep_interval
                     and monotonic() >= self._next_sweep and self.status_batch_size >= 2):
@@ -902,7 +903,13 @@ class ReplicationReconciliationWorker(_Stats):
             totals["waiting"], totals["failed"] + promotion_failures, status_latency_ms, promotion_latency_ms,
             pressure_percent, self._effective_promotion_batch_size,
         )
-        if durability:
+        # A fully observed page that confirmed durability can keep its start deadline.
+        # Incomplete observations or Store pressure need the full pause after work.
+        productive_page = (
+            full_maintenance_page and totals["checked"] == len(durability)
+            and totals["purged"] > 0 and not (totals["failed"] or promotion_failures or error_cids)
+        )
+        if durability and not productive_page:
             self._next_maintenance_poll = monotonic() + self.maintenance_cycle_seconds
         self._finish(started, before)
 

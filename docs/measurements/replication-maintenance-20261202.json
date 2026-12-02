@@ -1,0 +1,269 @@
+{
+  "lab": "Omarchy, isolated Docker network",
+  "date": "2026-12-02",
+  "baseline_minter": "887d632777e2a5c600cf0c1345e9861423c6aea2",
+  "candidate_publisher_sha256": "de907e8491ae12044dd2285051b7aa6a8e474296204efbd542a2799985474582",
+  "method": {
+    "arms_in_order": [
+      "base",
+      "new"
+    ],
+    "arks_per_arm": 80,
+    "metadata_upload_concurrency": 4,
+    "site_b": "Stop Kubo and Cluster during the first wave, restart before the second wave.",
+    "durability_page_limit": 10,
+    "global_status_delay_ms_per_cid": 400,
+    "publish_after": 1,
+    "durability_target": 2,
+    "publication_p95": "95th percentile of each ARK’s elapsed time from first DRAFT to first PUBLISHED in PostgreSQL.",
+    "store_cpu": "Percent of one CPU core.",
+    "start_to_start": "Median time between first Store batch requests for consecutive maintenance pages, following fully successful pages."
+  },
+  "chain_check": {
+    "height": 344,
+    "contract_count": 160,
+    "matched_ark_name_naan_url_l1_per_arm": {
+      "base": 80,
+      "new": 80
+    }
+  },
+  "test_suite": {
+    "passed": 301,
+    "failed": 0,
+    "skipped": 0,
+    "postgresql": "16.16"
+  },
+  "scope": "Single trial per arm with real clusters, Kubo, PostgreSQL and Besu. Productive drainage mostly followed publication. Concurrent publication latency while draining still needs a controlled test. Physical replication and scheduling both affect time from site return.",
+  "results": {
+    "base": {
+      "ARKs": 80,
+      "pub_p95_s": 10.386774063110352,
+      "pub_p50_s": 9.157918572425842,
+      "first_intake_pub_p95_s": 10.401484966278076,
+      "second_intake_pub_p95_s": 9.933697938919067,
+      "published_with_B_back_n": 25,
+      "published_with_B_back_p95_s": 9.933697938919067,
+      "draft_after_B_back": 25,
+      "published_before_B_start": 55,
+      "durable_before_B_start": 0,
+      "confirmed_before_B_ready": 0,
+      "lat_published_to_durable_median_s": 131.8903033733368,
+      "lat_published_to_durable_p95_s": 158.37238907814026,
+      "publish_rate_per_min_first_draft_to_last_publish": 127.4621636473731,
+      "all_confirmed_elapsed_since_B_ready_s": 154.98007130622864,
+      "restored_to_first_confirmation_s": 101.59091424942017,
+      "first_to_last_confirmation_after_restored_s": 53.38915705680847,
+      "first_to_last_confirmation_rate_min": 88.78207226528087,
+      "logged_nonempty_cycles": 29,
+      "full_productive_matches": 7,
+      "fully_observed_full_productive_pages": 7,
+      "next_maintenance_first_http_start_gaps_s": [
+        6.780822515487671,
+        6.769718408584595,
+        6.802732229232788,
+        6.775342702865601,
+        6.750064849853516,
+        6.758672475814819,
+        6.784947872161865
+      ],
+      "next_maintenance_first_http_gap_median_s": 6.775342702865601,
+      "sampled_fully_successful_maintenance_pages": 7,
+      "sampled_adjacent_full_starts_delta_s": [
+        6.780576944351196,
+        6.769711017608643,
+        6.803285837173462,
+        6.774359226226807,
+        6.749817848205566,
+        6.760014295578003
+      ],
+      "after_restore": {
+        "duration_s": 154.98007130622864,
+        "confirmed": 80,
+        "confirmed_min": 30.97172403873509,
+        "http_calls": 127,
+        "http_rps": 0.819460198524866,
+        "status_batches": 26,
+        "status_batch_rps": 0.1677635052098151,
+        "http_5xx": 0,
+        "http_4xx": 0,
+        "status_batch_server_ms_p95": 1702.06912499998,
+        "status_batch_client_ms_p95": 1704.542,
+        "status_batch_client_errors": 0,
+        "http_by_route": {
+          "/health": 51,
+          "/v1/store": 50,
+          "/v1/status/batch": 26
+        },
+        "cycle_durables": 74,
+        "transiently_deferred_ark_attempts": 98,
+        "waiting_ark_attempts": 48,
+        "worker_cycles_with_checks": 24,
+        "cpu_pct_of_core": 1.39724203280562,
+        "peak_working_set_mib": 49.890625
+      },
+      "all": {
+        "duration_s": 168.85136604309082,
+        "confirmed": 80,
+        "confirmed_min": 28.42736847491682,
+        "http_calls": 254,
+        "http_rps": 1.5042815817976816,
+        "status_batches": 30,
+        "status_batch_rps": 0.1776710529682301,
+        "http_5xx": 0,
+        "http_4xx": 0,
+        "status_batch_server_ms_p95": 1710.929257999851,
+        "status_batch_client_ms_p95": 1714.247,
+        "status_batch_client_errors": 0,
+        "http_by_route": {
+          "/health": 64,
+          "/v1/store": 160,
+          "/v1/status/batch": 30
+        },
+        "cycle_durables": 74,
+        "transiently_deferred_ark_attempts": 98,
+        "waiting_ark_attempts": 58,
+        "worker_cycles_with_checks": 28,
+        "cpu_pct_of_core": 2.219870945100853,
+        "peak_working_set_mib": 49.890625
+      },
+      "local_cluster_pin_markers": {
+        "records": 80,
+        "distinct_roots": 160,
+        "acks_A": 160,
+        "acks_B": 160,
+        "seconds_after_B_restored_for_B_both_roots": {
+          "n": 80,
+          "p50_s": 99.94128227233887,
+          "p95_s": 101.34828233718872,
+          "min_s": 98.34428238868713,
+          "max_s": 101.48228240013123
+        },
+        "seconds_after_B_restored_for_both_sites_both_roots": {
+          "n": 80,
+          "p50_s": 99.94128227233887,
+          "p95_s": 101.34828233718872,
+          "min_s": 98.34428238868713,
+          "max_s": 101.48228240013123
+        },
+        "seconds_from_both_acks_to_Minter_durable": {
+          "n": 80,
+          "p50_s": 28.707991003990173,
+          "p95_s": 53.6139600276947,
+          "min_s": 2.74470591545105,
+          "max_s": 56.22583293914795
+        }
+      }
+    },
+    "new": {
+      "ARKs": 80,
+      "pub_p95_s": 10.112246990203857,
+      "pub_p50_s": 8.728914499282837,
+      "first_intake_pub_p95_s": 10.160236120223999,
+      "second_intake_pub_p95_s": 9.896183013916016,
+      "published_with_B_back_n": 25,
+      "published_with_B_back_p95_s": 9.896183013916016,
+      "draft_after_B_back": 25,
+      "published_before_B_start": 55,
+      "durable_before_B_start": 0,
+      "confirmed_before_B_ready": 0,
+      "lat_published_to_durable_median_s": 30.869644045829773,
+      "lat_published_to_durable_p95_s": 65.70362114906311,
+      "publish_rate_per_min_first_draft_to_last_publish": 127.58741573237073,
+      "all_confirmed_elapsed_since_B_ready_s": 62.522488832473755,
+      "restored_to_first_confirmation_s": 21.049200773239136,
+      "first_to_last_confirmation_after_restored_s": 41.47328805923462,
+      "first_to_last_confirmation_rate_min": 114.290431789012,
+      "logged_nonempty_cycles": 16,
+      "full_productive_matches": 7,
+      "fully_observed_full_productive_pages": 7,
+      "next_maintenance_first_http_start_gaps_s": [
+        5.7762579917907715,
+        5.77333927154541,
+        5.756450414657593,
+        5.821382761001587,
+        5.774751901626587,
+        5.75695013999939
+      ],
+      "next_maintenance_first_http_gap_median_s": 5.7740455865859985,
+      "sampled_fully_successful_maintenance_pages": 7,
+      "sampled_adjacent_full_starts_delta_s": [
+        5.778831958770752,
+        5.773943185806274,
+        5.755300760269165,
+        5.820503234863281,
+        5.776484727859497,
+        5.756091117858887
+      ],
+      "after_restore": {
+        "duration_s": 62.522488832473755,
+        "confirmed": 80,
+        "confirmed_min": 76.77237566248183,
+        "http_calls": 91,
+        "http_rps": 1.455476288601218,
+        "status_batches": 13,
+        "status_batch_rps": 0.20792518408588828,
+        "http_5xx": 0,
+        "http_4xx": 0,
+        "status_batch_server_ms_p95": 2688.142524000341,
+        "status_batch_client_ms_p95": 2691.576,
+        "status_batch_client_errors": 0,
+        "http_by_route": {
+          "/v1/status/batch": 13,
+          "/health": 28,
+          "/v1/store": 50
+        },
+        "cycle_durables": 70,
+        "transiently_deferred_ark_attempts": 0,
+        "waiting_ark_attempts": 30,
+        "worker_cycles_with_checks": 12,
+        "cpu_pct_of_core": 1.9890249709649264,
+        "peak_working_set_mib": 49.8203125
+      },
+      "all": {
+        "duration_s": 76.09306716918945,
+        "confirmed": 80,
+        "confirmed_min": 63.08064819265886,
+        "http_calls": 216,
+        "http_rps": 2.8386291686696485,
+        "status_batches": 16,
+        "status_batch_rps": 0.21026882730886287,
+        "http_5xx": 0,
+        "http_4xx": 0,
+        "status_batch_server_ms_p95": 2688.142524000341,
+        "status_batch_client_ms_p95": 2691.576,
+        "status_batch_client_errors": 0,
+        "http_by_route": {
+          "/health": 40,
+          "/v1/store": 160,
+          "/v1/status/batch": 16
+        },
+        "cycle_durables": 70,
+        "transiently_deferred_ark_attempts": 0,
+        "waiting_ark_attempts": 30,
+        "worker_cycles_with_checks": 15,
+        "cpu_pct_of_core": 3.6178636714065324,
+        "peak_working_set_mib": 49.8203125
+      }
+    },
+    "changes_pct": {
+      "pub_p95_s": -2.643,
+      "publish_rate_per_min_first_draft_to_last_publish": 0.098,
+      "all_confirmed_elapsed_since_B_ready_s": -59.658,
+      "published_with_B_back_p95_s": -0.378,
+      "second_intake_pub_p95_s": -0.378,
+      "p95_in_5pct_budget": true,
+      "all": {
+        "confirmed_min": 121.901,
+        "http_rps": 88.703,
+        "status_batch_rps": 18.347,
+        "cpu_pct_of_core": 62.976
+      },
+      "after_restore": {
+        "confirmed_min": 147.879,
+        "http_rps": 77.614,
+        "status_batch_rps": 23.939,
+        "cpu_pct_of_core": 42.354
+      }
+    }
+  }
+}

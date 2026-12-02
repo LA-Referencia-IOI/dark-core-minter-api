@@ -143,6 +143,62 @@ def test_finite_promotion_waits_for_critical_work_and_uses_only_due_pins(test_db
     )
 
 
+@pytest.mark.parametrize(("published", "fresh", "page_size", "last_status", "expected_pause"), [
+    (3, 0, 4, "pinned", 1),  # Two confirmed in the capped page, one queued for the next turn.
+    (1, 0, 4, "pinned", 5),  # A short last page.
+    (2, 1, 4, "pinned", 5),  # Mixed with a first copy.
+    (1, 1, 1, "pinned", 5),  # Single maintenance slot with a displaced first pin.
+    (2, 0, 4, "pinning", 1),  # A healthy response, one confirmed and one still replicating.
+    (2, 0, 4, "unknown", 5),  # One ARK succeeded and the other needs a retry.
+    (2, 0, 4, "all-pending", 5),  # The site is still down.
+    (2, 0, 4, "peer-error", 5),  # Store returned a peer error alongside a confirmation.
+])
+def test_maintenance_cadence_after_store_work(
+    test_db_engine, monkeypatch, published, fresh, page_size, last_status, expected_pause,
+):
+    clock = 100
+    monkeypatch.setattr(publisher, "monotonic", lambda: clock)
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: sessionmaker(bind=test_db_engine))
+    monkeypatch.setattr(publisher, "acquire_ark_lock", lambda _: Session(test_db_engine))
+    with Session(test_db_engine) as db:
+        for i in range(published):
+            enqueue(db, f"old-{i}", published=True)
+        if fresh:
+            enqueue(db, "new")
+        db.commit()
+
+    def observe(cids):
+        nonlocal clock
+        clock += 4
+        if last_status == "all-pending":
+            return {cid: SimpleNamespace(total_replicas=1, status="pinning") for cid in cids}
+        observed = {cid: SimpleNamespace(total_replicas=2, status="pinned") for cid in cids}
+        if "old-1-l2" in observed:
+            observed["old-1-l2"] = SimpleNamespace(
+                total_replicas=2 if last_status == "pinned" else 1,
+                status="error" if last_status == "peer-error" else last_status,
+                error_replicas=int(last_status == "peer-error"),
+            )
+        return observed
+
+    storage = Mock()
+    storage.get_replication_statuses.side_effect = observe
+    worker = publisher.ReplicationReconciliationWorker(
+        storage, page_size=page_size, promotion_batch_size=4, concurrency=1, pin_everywhere=True,
+        maintenance_cycle_seconds=5,
+    )
+    worker.run_publish_cycle()
+    assert worker._maintenance_delay() == expected_pause
+    storage.get_replication_statuses.assert_called_once()
+    if published == 3:
+        assert worker.next_wake_plan({}) == (1, "maintenance_paced")
+        worker.run_publish_cycle()
+        storage.get_replication_statuses.assert_called_once()
+        clock += 1
+        worker.run_publish_cycle()
+        assert storage.get_replication_statuses.call_args.args[0] == ["old-2-l1", "old-2-l2"]
+
+
 def test_due_retries_get_turns_and_future_retries_keep_their_schedule(test_db_engine):
     now = publisher._now()
     with Session(test_db_engine) as db:
