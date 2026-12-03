@@ -91,7 +91,7 @@ class ARKStatusBatchResult(BaseModel):
             return value
     status: Optional[ARKResponse] = Field(
         None,
-        description="The same ARK representation returned by GET /api/v1/arks/{ark}",
+        description="Full ARK details by default, or only ark and state when view=state",
     )
     error: Optional[ARKStatusBatchError] = Field(
         None,

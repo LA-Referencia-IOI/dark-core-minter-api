@@ -482,7 +482,7 @@ flowchart TD
 - After metadata persistence succeeds, PostgreSQL retains `level1_json` and `original_content` while replication is pending. The replication worker purges these payload fields only after publication and confirmation of the target replica count for both CIDs.
 - `GET /api/v1/arks/{ark}` returns `minimal_metadata` from local DB when available; after purge it best-effort loads Level-1 from the configured storage backend using `level1_cid`.
 - If that storage lookup fails, `GET /api/v1/arks/{ark}` still returns state, target, CIDs, and schema without `minimal_metadata`.
-- `POST /api/v1/arks/status/batch` is the versioned (`version: "v1"`) reconciliation read API. The Minter router does not require authentication for this read, although a gateway may restrict it. It accepts `{"arks": ["ark:..."]}` with 1--100 values and returns ordered `results`, each with the requested `ark` and either `status` (the GET representation) or `{ "error": { "code", "message", "retryable" } }`. Invalid, missing, and blockchain-failed values do not abort sibling results. It is distinct from `POST /api/v1/arks/batch`, which reserves identifiers.
+- `POST /api/v1/arks/status/batch` is the versioned (`version: "v1"`) reconciliation read API. The Minter router does not require authentication for this read, although a gateway may restrict it. It accepts `{"arks": ["ark:..."]}` with 1--100 values and returns ordered `results`, each with the requested `ark` and either `status` (the GET representation by default, or just `ark` and `state` with `view=state`) or `{ "error": { "code", "message", "retryable" } }`. Invalid, missing, and blockchain-failed values do not abort sibling results. It is distinct from `POST /api/v1/arks/batch`, which reserves identifiers.
 - The storage backend stores the immutable content addressed versions.
 - The storage backend interface and Level-1 schema are shared with the resolver through `dark-core-lib`.
 
@@ -570,6 +570,18 @@ It returns the same ordered v1 results with only the ARK and lifecycle state
 in each successful status. Minter reads local states together in one SQL query,
 consults Besu for missing identifiers, and skips metadata retrieval. The default
 batch view still returns the full ARK representation.
+
+Example for a poller (set `MINTER_URL` to the gateway origin):
+
+```sh
+curl --fail-with-body -sS "$MINTER_URL/api/v1/arks/status/batch?view=state" \
+  -H 'Content-Type: application/json' --data '{"arks":["ark:12345/2s000008660"]}'
+```
+
+For a published ARK the result contains `"status":{"ark":"ark:12345/2s000008660","state":"P"}`.
+Check each result for `error` before reading `status`, even on HTTP 200.
+Retry entries marked `retryable` as reads. A publication state does not establish
+the current number of IPFS replicas.
 
 ### Worker errors and explicit retry
 
