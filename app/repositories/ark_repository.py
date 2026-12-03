@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
-from sqlalchemy import and_, func, or_, update
+from sqlalchemy import and_, func, or_, tuple_, update
 from sqlalchemy.orm import Session, load_only
 
 from app.database.models import ARKRecord, ARKMetadata, ProcessingErrorCodeModel
@@ -225,6 +225,15 @@ class ARKRepository:
         return (
             self.db.query(ARKRecord).filter(ARKRecord.naan == naan, ARKRecord.name == name).first()
         )
+
+    def get_states_by_identifier(self, identifiers: set[tuple[str, str]]) -> dict[tuple[str, str], str]:
+        """Read only the lifecycle state for the requested ARK identifiers."""
+        if not identifiers:
+            return {}
+        rows = self.db.query(ARKRecord.naan, ARKRecord.name, ARKRecord.state).filter(
+            tuple_(ARKRecord.naan, ARKRecord.name).in_(sorted(identifiers))
+        )
+        return {(naan, name): state for naan, name, state in rows}
 
     def get_by_naan_name(self, naan: str, name: str) -> Optional[ARKRecord]:
         """

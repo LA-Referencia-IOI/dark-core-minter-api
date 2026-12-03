@@ -1,6 +1,10 @@
 """Contract tests for the bounded ARK reconciliation status batch endpoint."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
+
+from sqlalchemy import event
+from dark_core_lib.exceptions import ARKNotFoundError
 
 from fastapi import HTTPException
 
@@ -121,3 +125,50 @@ def test_both_spellings_return_compact_status(client, test_db, mock_corelib):
     rows = response.json()["results"]
     assert [row["ark"] for row in rows] == [ark, ark]
     assert [row["status"]["ark"] for row in rows] == [ark, ark]
+
+def test_state_view_reads_one_sql_batch_without_store_or_besu_for_local_rows(client, mock_corelib, test_db):
+    arks = [_create(test_db, i, ARKState.PUBLISHED) for i in range(100)]
+    queries = []
+    def record_query(conn, cursor, statement, parameters, context, executemany):
+        queries.append(statement)
+
+    event.listen(test_db.bind, "before_cursor_execute", record_query)
+    try:
+        with patch("app.api.arks.get_metadata_storage", side_effect=AssertionError("unexpected Store access")):
+            response = client.post(f"{ENDPOINT}?view=state", json={"arks": arks})
+    finally:
+        event.remove(test_db.bind, "before_cursor_execute", record_query)
+
+    assert response.status_code == 200
+    assert response.json()["results"] == [{"ark": ark, "status": {"ark": ark, "state": "P"}} for ark in arks]
+    assert len(queries) == 1
+    assert "ark_metadata" not in queries[0]
+    mock_corelib.get_ark.assert_not_called()
+    mock_corelib.ark_exists.assert_not_called()
+
+
+def test_state_view_preserves_local_state_order_duplicates_and_reports_chain_fallback(client, mock_corelib, test_db):
+    local = _create(test_db, 1, ARKState.UPDATE)
+    chain, missing, unavailable = [_ark(i) for i in range(2, 5)]
+
+    def lookup(naan, name):
+        if name == chain.split("/")[1]:
+            return SimpleNamespace()
+        if name == missing.split("/")[1]:
+            raise ARKNotFoundError("missing")
+        raise RuntimeError("RPC unavailable")
+
+    mock_corelib.get_ark.side_effect = lookup
+    with patch("app.api.arks.get_metadata_storage", side_effect=AssertionError("unexpected Store access")):
+        response = client.post(f"{ENDPOINT}?view=state", json={"arks": [chain, local, missing, "invalid", unavailable, chain]})
+
+    assert response.status_code == 200
+    rows = response.json()["results"]
+    assert [row["ark"] for row in rows] == [chain, local, missing, "invalid", unavailable, chain]
+    assert rows[0] == rows[-1]
+    assert rows[0]["status"]["state"] == "P"
+    assert rows[1]["status"]["state"] == "U"
+    assert [rows[i]["error"]["code"] for i in (2, 3, 4)] == ["not_found", "invalid_ark", "blockchain_error"]
+    assert rows[4]["error"]["retryable"]
+    assert mock_corelib.get_ark.call_count == 3
+    mock_corelib.ark_exists.assert_not_called()

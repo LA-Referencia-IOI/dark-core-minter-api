@@ -6,13 +6,14 @@ Implements the ARK lifecycle: reserved -> draft -> published -> tombstone.
 
 import json
 import logging
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Path
+from typing import Literal, Optional
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 from dark_core_lib import DARKCoreClient
+from dark_core_lib.exceptions import ARKNotFoundError
 from dark_core_lib.metadata import Level1Metadata, MetadataStorage
 
 from app.dependencies import get_corelib_client, get_db, get_metadata_storage
@@ -390,6 +391,20 @@ async def batch_reserve_ark(
     )
 
 
+def _parse_status_ark(ark: str) -> tuple[str, str]:
+    from app.repositories.ark_repository import parse_ark
+
+    try:
+        naan, name = parse_ark(ark)
+        _validate_ark_checkdigit_if_enabled(naan, name)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid ARK format. Expected ark:NAAN/suffix",
+        ) from exc
+    return naan, name
+
+
 def _get_ark_status(
     ark: str,
     corelib_client: DARKCoreClient,
@@ -397,17 +412,8 @@ def _get_ark_status(
     db: Session,
 ) -> ARKResponse:
     """Resolve one ARK using the public GET endpoint's read semantics."""
-    from app.repositories.ark_repository import parse_ark
-
-    try:
-        naan, name = parse_ark(ark)
-        ark = f"ark:{naan}/{name}"
-        _validate_ark_checkdigit_if_enabled(naan, name)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid ARK format. Expected ark:NAAN/suffix",
-        ) from exc
+    naan, name = _parse_status_ark(ark)
+    ark = f"ark:{naan}/{name}"
 
     ark_repo = ARKRepository(db)
     db_ark = ark_repo.get_by_ark(ark)
@@ -475,13 +481,50 @@ def _status_batch_error(exc: Exception) -> ARKStatusBatchError:
     return ARKStatusBatchError(code="blockchain_error", message=str(exc), retryable=True)
 
 
+def _get_batch_states(arks: list[str], client: DARKCoreClient, db: Session) -> list[ARKStatusBatchResult]:
+    identifiers = {}
+    errors = {}
+    for ark in dict.fromkeys(arks):
+        try:
+            identifiers[ark] = _parse_status_ark(ark)
+        except HTTPException as exc:
+            errors[ark] = _status_batch_error(exc)
+
+    states = ARKRepository(db).get_states_by_identifier(set(identifiers.values()))
+    by_identifier = {}
+    for identifier in dict.fromkeys(identifiers.values()):
+        naan, name = identifier
+        state = states.get(identifier)
+        if state is None:
+            # Local lifecycle state takes precedence. Only a missing row needs Besu.
+            try:
+                client.get_ark(naan, name)
+                state = ARKState.PUBLISHED
+            except ARKNotFoundError:
+                by_identifier[identifier] = (None, ARKStatusBatchError(code="not_found", message="ARK not found"))
+                continue
+            except Exception as exc:
+                logger.warning("Batch state lookup failed for ark:%s/%s: %s", naan, name, exc)
+                by_identifier[identifier] = (None, _status_batch_error(exc))
+                continue
+
+        by_identifier[identifier] = (ARKResponse(ark=f"ark:{naan}/{name}", state=state), None)
+
+    results = []
+    for ark in arks:
+        status, error = (None, errors[ark]) if ark in errors else by_identifier[identifiers[ark]]
+        results.append(ARKStatusBatchResult(ark=ark, status=status, error=error))
+    return results
+
+
 @router.post(
     "/status/batch",
     response_model=ARKStatusBatchResponse,
     response_model_exclude_none=True,
     summary="Batch ARK status lookup",
     description=(
-        "Version v1. Resolves up to 100 ARKs using GET /arks/{ark} semantics. "
+        "Version v1. Resolves up to 100 ARKs using GET /arks/{ark} semantics by default. "
+        "Use view=state for lifecycle states without metadata. "
         "Each result is independent: malformed, absent, and blockchain-failed "
         "ARKs are represented by a structured per-item error."
     ),
@@ -489,10 +532,14 @@ def _status_batch_error(exc: Exception) -> ARKStatusBatchError:
 async def batch_get_ark_status(
     request: ARKStatusBatchRequest,
     corelib_client: DARKCoreClient = Depends(get_corelib_client),
-    storage: MetadataStorage = Depends(get_metadata_storage),
     db: Session = Depends(get_db),
+    view: Literal["full", "state"] = Query("full"),
 ) -> ARKStatusBatchResponse:
     """Read up to 100 ARKs without allowing one failed lookup to abort the batch."""
+    if view == "state":
+        return ARKStatusBatchResponse(results=_get_batch_states(request.arks, corelib_client, db))
+
+    storage = get_metadata_storage()
     results = []
     for ark in request.arks:
         try:

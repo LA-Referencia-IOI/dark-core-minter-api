@@ -563,6 +563,14 @@ API mutations and metadata and replication attempts use the same PostgreSQL advi
 
 The detailed `config.chain.worker_page_size` field shows the active chain transaction pipeline window because chain page size and core-lib pipeline size are intentionally the same value. Cycle counters describe only the latest observation round, not lifetime totals or queue size.
 
+### Lightweight ARK reconciliation
+
+Use `POST /api/v1/arks/status/batch?view=state` to reconcile up to 100 ARKs.
+It returns the same ordered v1 results with only the ARK and lifecycle state
+in each successful status. Minter reads local states together in one SQL query,
+consults Besu for missing identifiers, and skips metadata retrieval. The default
+batch view still returns the full ARK representation.
+
 ### Worker errors and explicit retry
 
 `GET /api/v1/worker/errors` returns only permanent failures: records which
