@@ -523,8 +523,8 @@ def _get_batch_states(arks: list[str], client: DARKCoreClient, db: Session) -> l
     response_model_exclude_none=True,
     summary="Batch ARK status lookup",
     description=(
-        "Version v1. Resolves up to 100 ARKs using GET /arks/{ark} semantics by default. "
-        "Use view=state for lifecycle states without metadata. "
+        "Version v1. Resolves up to 100 ARKs with lifecycle states by default. "
+        "Use view=full for GET /arks/{ark} details. "
         "Each result is independent: malformed, absent, and blockchain-failed "
         "ARKs are represented by a structured per-item error."
     ),
@@ -533,7 +533,7 @@ async def batch_get_ark_status(
     request: ARKStatusBatchRequest,
     corelib_client: DARKCoreClient = Depends(get_corelib_client),
     db: Session = Depends(get_db),
-    view: Literal["full", "state"] = Query("full"),
+    view: Literal["full", "state"] = Query("state"),
 ) -> ARKStatusBatchResponse:
     """Read up to 100 ARKs without allowing one failed lookup to abort the batch."""
     if view == "state":

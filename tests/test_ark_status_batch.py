@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from sqlalchemy import event
 from dark_core_lib.exceptions import ARKNotFoundError
 
@@ -44,7 +45,7 @@ def test_status_batch_mixed_pending_and_published_states(client, test_db, mock_c
         url="https://chain.example", cid="chain-cid"
     )
 
-    response = client.post(ENDPOINT, json={"arks": [reserved, draft, published]})
+    response = client.post(f"{ENDPOINT}?view=full", json={"arks": [reserved, draft, published]})
 
     assert response.status_code == 200
     body = response.json()
@@ -69,7 +70,7 @@ def test_status_batch_returns_per_item_not_found_invalid_and_chain_errors(client
     mock_corelib.ark_exists.side_effect = lambda naan, name: name == valid_chain_failure.split("/", 1)[1]
     mock_corelib.get_ark.side_effect = RuntimeError("RPC unavailable")
 
-    response = client.post(ENDPOINT, json={"arks": [missing, invalid, valid_chain_failure]})
+    response = client.post(f"{ENDPOINT}?view=full", json={"arks": [missing, invalid, valid_chain_failure]})
 
     assert response.status_code == 200
     results = response.json()["results"]
@@ -109,7 +110,7 @@ def test_status_batch_continues_after_isolated_blockchain_failure(client, test_d
     mock_corelib.ark_exists.return_value = True
     mock_corelib.get_ark.side_effect = RuntimeError("one lookup failed")
 
-    response = client.post(ENDPOINT, json={"arks": [failed_chain, pending]})
+    response = client.post(f"{ENDPOINT}?view=full", json={"arks": [failed_chain, pending]})
 
     assert response.status_code == 200
     results = response.json()["results"]
@@ -126,7 +127,9 @@ def test_both_spellings_return_compact_status(client, test_db, mock_corelib):
     assert [row["ark"] for row in rows] == [ark, ark]
     assert [row["status"]["ark"] for row in rows] == [ark, ark]
 
-def test_state_view_reads_one_sql_batch_without_store_or_besu_for_local_rows(client, mock_corelib, test_db):
+
+@pytest.mark.parametrize("query", ["", "?view=state"])
+def test_state_view_reads_one_sql_batch_without_store_or_besu_for_local_rows(client, mock_corelib, test_db, query):
     arks = [_create(test_db, i, ARKState.PUBLISHED) for i in range(100)]
     queries = []
     def record_query(conn, cursor, statement, parameters, context, executemany):
@@ -135,7 +138,7 @@ def test_state_view_reads_one_sql_batch_without_store_or_besu_for_local_rows(cli
     event.listen(test_db.bind, "before_cursor_execute", record_query)
     try:
         with patch("app.api.arks.get_metadata_storage", side_effect=AssertionError("unexpected Store access")):
-            response = client.post(f"{ENDPOINT}?view=state", json={"arks": arks})
+            response = client.post(f"{ENDPOINT}{query}", json={"arks": arks})
     finally:
         event.remove(test_db.bind, "before_cursor_execute", record_query)
 
