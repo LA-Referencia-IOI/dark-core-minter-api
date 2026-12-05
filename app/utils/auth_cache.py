@@ -1,33 +1,25 @@
 """
 Authorization cache utilities.
 
-Provides LRU cache with TTL for NAAN authorization checks.
+Provides bounded cache with TTL for NAAN authorization checks.
 This implementation is thread-safe for concurrent access.
 """
 
-import time
+from time import monotonic
 import logging
 import threading
-from functools import lru_cache
 from typing import Dict, Tuple
-
-from dark_core_lib import DARKCoreClient
 
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
 
-class AuthorizationCheckUnavailable(RuntimeError):
-    """Raised when authorization cannot be checked reliably."""
-
-
 class AuthorizationCache:
     """
-    LRU cache with TTL for authorization checks.
+    bounded cache with TTL for authorization checks.
     
-    Caches results of is_authorized_for_naan() calls to reduce
-    blockchain queries and improve performance.
+    Stores reservation permissions for a fixed time after a fresh chain read.
     """
     
     def __init__(self, ttl: int = 60, maxsize: int = 1000):
@@ -65,7 +57,7 @@ class AuthorizationCache:
                 result, timestamp = self._cache[key]
                 
                 # Check if expired
-                if time.time() - timestamp < self.ttl:
+                if monotonic() - timestamp < self.ttl:
                     logger.debug(f"Cache HIT: {authority_id} for NAAN {naan}")
                     return True, result
                 else:
@@ -97,7 +89,7 @@ class AuthorizationCache:
                 del self._cache[oldest_key]
                 logger.debug(f"Cache evicted oldest entry: {oldest_key}")
             
-            self._cache[key] = (is_authorized, time.time())
+            self._cache[key] = (is_authorized, monotonic())
         logger.debug(f"Cache SET: {authority_id} for NAAN {naan} = {is_authorized}")
     
     def clear(self) -> None:
@@ -132,48 +124,3 @@ def get_auth_cache() -> AuthorizationCache:
         )
     
     return _auth_cache
-
-
-def check_authorization_cached(
-    corelib_client: DARKCoreClient,
-    authority_id: str,
-    naan: str,
-) -> bool:
-    """
-    Check if authority is authorized for NAAN with caching.
-    
-    Args:
-        corelib_client: DARKCoreClient instance
-        authority_id: Authority UUID
-        naan: NAAN to check
-    
-    Returns:
-        True if authorized, False otherwise
-
-    Raises:
-        AuthorizationCheckUnavailable: if the authorization source cannot be read
-    """
-    authority_id = authority_id.strip()
-    naan = naan.strip()
-    cache = get_auth_cache()
-    
-    # Try cache first
-    is_cached, result = cache.get(authority_id, naan)
-    if is_cached:
-        return result
-    
-    # Cache miss, query blockchain
-    try:
-        result = corelib_client.is_authorized_for_naan(authority_id, naan)
-        if result:
-            cache.set(authority_id, naan, result)
-        else:
-            logger.debug(f"Authorization negative result not cached: {authority_id} for NAAN {naan}")
-        return result
-    except Exception as e:
-        logger.error(f"Error checking authorization for {authority_id} / NAAN {naan}: {e}")
-        # Do not convert infrastructure/read errors into "not authorized".
-        # The caller should return a retriable response instead of a misleading 403.
-        raise AuthorizationCheckUnavailable(
-            f"Authorization check unavailable for authority {authority_id} and NAAN {naan}"
-        ) from e

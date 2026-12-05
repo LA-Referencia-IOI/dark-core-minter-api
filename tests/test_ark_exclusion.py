@@ -70,6 +70,7 @@ def client(engine, monkeypatch):
     app.include_router(worker_api.router, prefix="/worker")
     app.dependency_overrides[require_authority_identity] = lambda: {"authority_id": "authority"}
     core = Mock()
+    core.get_authority_by_uuid.return_value.naans = ["12345"]
     core.config.default_gas_limit = 100000
     app.dependency_overrides[get_corelib_client] = lambda: core
     app.dependency_overrides[get_authority_reader] = lambda: core.get_authority_by_uuid
@@ -79,6 +80,7 @@ def client(engine, monkeypatch):
             yield db
     app.dependency_overrides[get_db] = database
     monkeypatch.setattr(arks, "_validate_ark_checkdigit_if_enabled", lambda *a: None)
+    monkeypatch.setattr("app.utils.auth_cache._auth_cache", None)
     with TestClient(app) as client:
         yield client
 

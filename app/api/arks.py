@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
+from starlette.concurrency import run_in_threadpool
 
 from dark_core_lib import DARKCoreClient
 from dark_core_lib.exceptions import ARKNotFoundError
@@ -23,12 +24,6 @@ from app.middleware.auth import (
     require_authority_identity,
 )
 from app.utils.noid import mint_ark_id, validate_name_checkdigit
-from app.utils.auth_cache import AuthorizationCheckUnavailable, check_authorization_cached
-from app.utils.error_headers import (
-    AUTHORIZATION_CHECK_UNAVAILABLE,
-    AUTHORIZATION_FAILED,
-    dark_http_exception,
-)
 from app.models.states import ARKState
 from app.repositories import ARKRepository, NoidCounterRepository
 from app.models.requests import (
@@ -44,7 +39,13 @@ from app.models.responses import (
     ARKStatusBatchResponse,
     ARKStatusBatchResult,
 )
-from app.middleware.authority_lifecycle import require_mutation_identity, require_current_owner
+from app.middleware.authority_lifecycle import (
+    get_authority_reader,
+    require_assigned_identity,
+    require_current_owner,
+    require_mutation_identity,
+    require_reservation_permission,
+)
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -143,31 +144,6 @@ def _resolve_minimal_metadata(
     return _load_minimal_metadata_from_storage(level1_cid or fallback_level1_cid, storage)
 
 
-def _ensure_authorized_for_naan(
-    corelib_client: DARKCoreClient,
-    authority_id: str,
-    naan: str,
-) -> None:
-    """Validate authority/NAAN authorization without masking read failures."""
-    try:
-        is_authorized = check_authorization_cached(corelib_client, authority_id, naan)
-    except AuthorizationCheckUnavailable as exc:
-        raise dark_http_exception(
-            status_code=503,
-            detail=str(exc),
-            error_code=AUTHORIZATION_CHECK_UNAVAILABLE,
-            retryable=True,
-        ) from exc
-
-    if not is_authorized:
-        raise dark_http_exception(
-            status_code=403,
-            detail=f"Authority {authority_id} not authorized for NAAN {naan}",
-            error_code=AUTHORIZATION_FAILED,
-            retryable=False,
-        )
-
-
 @router.post(
     "",
     response_model=ARKResponse,
@@ -178,8 +154,8 @@ def _ensure_authorized_for_naan(
 )
 async def reserve_ark(
     request: ReserveARKRequest,
-    identity: dict = Depends(require_mutation_identity),
-    corelib_client: DARKCoreClient = Depends(get_corelib_client),
+    identity: dict = Depends(require_assigned_identity),
+    lookup=Depends(get_authority_reader),
     db: Session = Depends(get_db),
 ) -> ARKResponse:
     """
@@ -191,7 +167,7 @@ async def reserve_ark(
     naan = request.naan.strip()
 
     # 1. Validate authorization (with cache)
-    _ensure_authorized_for_naan(corelib_client, authority_id, naan)
+    await run_in_threadpool(require_reservation_permission, lookup, authority_id, naan)
     
     # 2. Allocate deterministic counter and persist reservation
     settings = get_settings()
@@ -275,8 +251,8 @@ async def reserve_ark(
 )
 async def batch_reserve_ark(
     request: ReserveBatchRequest,
-    identity: dict = Depends(require_mutation_identity),
-    corelib_client: DARKCoreClient = Depends(get_corelib_client),
+    identity: dict = Depends(require_assigned_identity),
+    lookup=Depends(get_authority_reader),
     db: Session = Depends(get_db),
 ) -> ARKBatchResponse:
     """
@@ -286,7 +262,7 @@ async def batch_reserve_ark(
     naan = request.naan.strip()
 
     # Validate authorization once for the batch (with cache)
-    _ensure_authorized_for_naan(corelib_client, authority_id, naan)
+    await run_in_threadpool(require_reservation_permission, lookup, authority_id, naan)
     
     settings = get_settings()
     ark_repo = ARKRepository(db)

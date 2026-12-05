@@ -54,8 +54,8 @@ def test_batch_reserve_logs_authority_lookup_failure(client, mock_corelib, test_
 
 
 def test_timeout_before_reservation_allows_full_batch_and_next_batch(client, mock_corelib, test_db):
-    active = SimpleNamespace(active=True)
-    mock_corelib.get_authority_by_uuid.side_effect = [TimeoutError(), active, active, active]
+    active = SimpleNamespace(active=True, naans=["12345"])
+    mock_corelib.get_authority_by_uuid.side_effect = [TimeoutError(), active]
     ids = [f"oai:test:{i}" for i in range(100)]
     first = _reserve_batch(client, "test-uuid", "12345", *ids)
     assert first.status_code == 200
@@ -66,7 +66,39 @@ def test_timeout_before_reservation_allows_full_batch_and_next_batch(client, moc
     assert recovered.json()["results"] == first.json()["results"]
     following = _reserve_batch(client, "test-uuid", "12345", "oai:test:100")
     assert following.status_code == 200
+    assert mock_corelib.get_authority_by_uuid.call_count == 2
+    mock_corelib.is_authorized_for_naan.assert_not_called()
     assert test_db.query(ARKRecord).count() == test_db.query(NoidCounter).one().next_value == 101
+
+
+@pytest.mark.parametrize(("active", "diagnostic"), [(True, "AUTHORIZATION_FAILED"), (False, None)])
+def test_reservation_rechecks_revocations_at_fixed_expiry(client, mock_corelib, test_db, monkeypatch, active, diagnostic):
+    seconds = 100
+    monkeypatch.setattr("app.utils.auth_cache.monotonic", lambda: seconds)
+    first = _reserve_batch(client, "test-uuid", "12345", "oai:lab:committed")
+    assert first.status_code == 200
+    mock_corelib.get_authority_by_uuid.return_value = SimpleNamespace(active=active, naans=[])
+
+    seconds += 59
+    recovered = _reserve_batch(client, "test-uuid", "12345", "oai:lab:committed")
+    assert recovered.json() == first.json()
+    mock_corelib.get_authority_by_uuid.assert_called_once_with("test-uuid")
+    mock_corelib.is_authorized_for_naan.assert_not_called()
+
+    seconds += 1
+    denied = _reserve_batch(client, "test-uuid", "12345", "oai:lab:denied")
+    assert denied.status_code == 403
+    if diagnostic:
+        assert denied.headers["X-DARK-Error-Code"] == diagnostic
+    else:
+        assert denied.json()["detail"] == "AUTHORITY_INACTIVE"
+    assert mock_corelib.get_authority_by_uuid.call_count == 2
+
+    mock_corelib.get_authority_by_uuid.side_effect = TimeoutError()
+    failed = _reserve_batch(client, "test-uuid", "12345", "oai:lab:failed")
+    assert failed.status_code == 503
+    assert failed.headers["X-DARK-Retryable"] == "true"
+    assert test_db.query(ARKRecord).count() == test_db.query(NoidCounter).one().next_value == 1
 
 
 def test_authority_revoked_during_retry_never_reserves(client, mock_corelib, test_db):
@@ -135,7 +167,7 @@ def test_authority_json_rpc_failure(client, mock_corelib, test_db, caplog, code,
 def test_temporary_json_rpc_error_recovers_before_reservation(client, mock_corelib, test_db, caplog):
     mock_corelib.get_authority_by_uuid.side_effect = [
         _rpc_failure(-32000, "World state unavailable"),
-        SimpleNamespace(active=True),
+        SimpleNamespace(active=True, naans=["12345"]),
     ]
     response = _reserve_batch(client, "test-uuid", "12345", "oai:lab:recovered")
 
@@ -223,7 +255,7 @@ def test_batch_reserve_tombstoned_client_item_does_not_block_new_reservation(cli
     assert {row.state for row in rows} == {ARKState.TOMBSTONE.value, ARKState.RESERVED.value}
 
 
-def test_batch_reserve_same_client_item_different_authority_or_naan_do_not_collide(client, test_db):
+def test_batch_reserve_same_client_item_different_authority_or_naan_do_not_collide(client, test_db, mock_corelib):
     first = _reserve_batch(client, "test-uuid", "12345", "oai:repo:same")
     second = _reserve_batch(client, "other-uuid", "12345", "oai:repo:same")
     third = _reserve_batch(client, "test-uuid", "67890", "oai:repo:same")
@@ -237,6 +269,7 @@ def test_batch_reserve_same_client_item_different_authority_or_naan_do_not_colli
         second.json()["results"][0]["ark"],
         third.json()["results"][0]["ark"],
     }
+    assert mock_corelib.get_authority_by_uuid.call_count == 3
     assert len(arks) == 3
     assert test_db.query(ARKRecord).filter(ARKRecord.client_item_id == "oai:repo:same").count() == 3
 

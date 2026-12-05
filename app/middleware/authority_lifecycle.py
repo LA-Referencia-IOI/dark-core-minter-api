@@ -1,4 +1,4 @@
-"""Fresh chain checks for mutations with no blockchain transaction backstop."""
+"""Chain authorization for mutations and local ARK reservations."""
 
 import logging
 from collections.abc import Mapping
@@ -16,7 +16,8 @@ from web3.exceptions import Web3RPCError
 from app.config import get_settings
 from app.dependencies import get_corelib_client
 from app.middleware.auth import require_authority_identity
-from app.utils.error_headers import dark_error_headers
+from app.utils.auth_cache import get_auth_cache
+from app.utils.error_headers import AUTHORIZATION_FAILED, dark_error_headers, dark_http_exception
 
 logger = logging.getLogger(__name__)
 RPC_TIMEOUT_SECONDS = 2
@@ -113,12 +114,38 @@ def _live_authority(lookup, authority_id, method):
             raise HTTPException(503, "AUTHORITY_STATUS_UNAVAILABLE", headers=headers) from exc
 
 
-def require_mutation_identity(request: Request, identity: dict = Depends(require_authority_identity),
-                              lookup=Depends(get_authority_reader)):
+def require_assigned_identity(identity: dict = Depends(require_authority_identity)):
     if not get_settings().authority_is_assigned(identity['authority_id']):
         raise HTTPException(403, 'AUTHORITY_NOT_ASSIGNED_TO_MINTER')
+    return identity
+
+
+def require_reservation_permission(lookup, authority_id: str, naan: str) -> None:
+    cache = get_auth_cache()
+    _, authorized = cache.get(authority_id, naan)
+    if authorized:
+        return
+
+    authority = _live_authority(lookup, authority_id, "POST")
+    if not authority.active:
+        raise HTTPException(403, "AUTHORITY_INACTIVE")
+    # get_authority returns the current NAAN list with the active flag.
+    if naan not in authority.naans:
+        raise dark_http_exception(
+            status_code=403,
+            detail=f"Authority {authority_id} not authorized for NAAN {naan}",
+            error_code=AUTHORIZATION_FAILED,
+            retryable=False,
+        )
+
+    # Only a successful chain read grants a new fixed TTL.
+    cache.set(authority_id, naan, True)
+
+
+def require_mutation_identity(request: Request, identity: dict = Depends(require_assigned_identity),
+                              lookup=Depends(get_authority_reader)):
     # PUT payloads are published asynchronously: the contract checks their signer.
-    # Reservations, local tombstones and administrative retry have no such check.
+    # Local tombstones and administrative retry have no such check.
     if request.method in {'POST', 'DELETE'}:
         authority = _live_authority(lookup, identity['authority_id'], request.method)
         if not authority.active:

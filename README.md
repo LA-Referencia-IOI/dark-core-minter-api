@@ -312,7 +312,13 @@ Important points:
 - The name format is `{shoulder}{generated_part}{checkdigit}`.
 - A uniqueness collision is retried with a new counter value.
 
-For a batch reservation, Minter checks the live authority before allocating any identifiers.
+For single and batch reservations, one live authority read supplies both its active status
+and the authorized NAANs. Minter caches a positive result per authority and NAAN in each
+process for a fixed 60 seconds by default (`AUTH_CACHE_TTL`). Cache hits do not extend
+the deadline. After expiry, Minter requires a successful chain read before allocating any
+identifiers. The request authentication still runs on each reservation. A revoked permission
+may admit local reservations until expiry. The contract still checks current permission when
+a transaction publishes an ARK.
 A transient RPC failure permits one more authority lookup. Each RPC request uses a two-second
 transport timeout, and the second lookup starts only within three seconds of the first.
 For JSON-RPC responses, only recognized Besu timeout, initial-sync and latest world-state
@@ -790,6 +796,30 @@ overrides it, and fixtures drop/recreate the test schema: use only a disposable
 database for that override. PostgreSQL-specific concurrency/locking behavior
 requires a separate PostgreSQL integration run. The notebooks test the complete
 published lifecycle against the deployed stack; unit tests are not that check.
+
+### Reservation authorization validation (2026-12-05)
+
+The Omarchy lab used a disposable Besu 26.6.1 chain and PostgreSQL 15
+database on an internal Docker network. The integration harness used the
+reservation HTTP endpoint and the Authority and dARK contract artifacts.
+
+| Check | Observed |
+| --- | --- |
+| Drop the HTTP response after PostgreSQL commits | Repeating the request with the original authority, NAAN and client item ID returned the same ARK. The database held one row and the counter advanced once. |
+| Revoke the NAAN while the positive cache entry is valid | Besu included the revocation in block 6. The publication transaction reverted in block 7 and the contract recorded zero ARKs. |
+| Retry a reservation after the fixed 60-second deadline | The API read Besu again, returned HTTP 403 and allocated no identifier. There was one authorization lookup before expiry and one after expiry. |
+
+The focused Minter run used the component's core-lib dependency and returned
+92 passed for `test_batch_idempotency.py`, `test_persistence.py`,
+`test_auth_cache.py`, `test_error_headers.py` and `test_signed_auth.py`.
+The full run returned 294 passed, 17 skipped and one failure in
+`test_replication_pidfile_blocks_duplicate_local_process`. The previous
+revision reproduced the same failure in the same container.
+
+Raw lab log SHA-256
+`2f6d19a5168f06725f0b34a05f4ce75aa19db584abef3e85326287bec50d368c`.
+Focused pytest log SHA-256
+`cd960faf44b11150b6e25c9ab047b0fecc8d8c16118e8d55bf5996431c54f647`.
 
 ## Deployment
 

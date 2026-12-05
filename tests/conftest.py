@@ -2,6 +2,7 @@
 Pytest configuration and fixtures.
 """
 
+from types import SimpleNamespace
 import os
 import tempfile
 import shutil
@@ -69,7 +70,10 @@ def mock_corelib():
         block_number=12345,
         txpool_pending=0,
     )
-    mock.is_authorized_for_naan.return_value = True  # Always authorized in tests
+    mock.is_authorized_for_naan.return_value = True
+    mock.get_authority_by_uuid.return_value = SimpleNamespace(
+        active=True, naans=["12345", "24680", "67890"], wallet_address="0xaaa"
+    )
     mock.ark_exists.return_value = False
     return mock
 
@@ -137,10 +141,13 @@ def override_get_db(test_db):
 
 
 @pytest.fixture
-def client(mock_corelib, override_get_db):
+def client(mock_corelib, override_get_db, monkeypatch):
     """
     Create a test client with mocked dependencies.
     """
+    from app.utils import auth_cache
+
+    monkeypatch.setattr(auth_cache, "_auth_cache", None)
     mock_metadata_storage = MagicMock()
     mock_metadata_storage.health_check.return_value = True
 

@@ -71,7 +71,7 @@ class Settings(BaseSettings):
     database_pool_size: int = 5
     database_max_overflow: int = 10
     
-    # Authorization Cache (LRU cache for NAAN validation)
+    # Fixed TTL for positive reservation permissions
     auth_cache_ttl: int = 60  # seconds
     auth_cache_maxsize: int = 1000
     

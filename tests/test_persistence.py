@@ -121,7 +121,7 @@ def test_reserve_ark_normalizes_authority_and_naan(client, test_db, mock_corelib
     )
 
     assert response.status_code == 201
-    mock_corelib.is_authorized_for_naan.assert_called_once_with("test-uuid", "24680")
+    mock_corelib.get_authority_by_uuid.assert_called_once_with("test-uuid")
 
     ark = response.json()["ark"]
     from app.repositories.ark_repository import parse_ark
@@ -159,8 +159,6 @@ def test_reserve_ark_skips_collided_counter_value(client, test_db, mock_corelib)
 
 def test_reserve_ark_unauthorized_naan(client, mock_corelib):
     """Test that unauthorized NAAN is rejected."""
-    # Simulate authorization failure
-    mock_corelib.is_authorized_for_naan.return_value = False
     
     response = client.post(
         "/api/v1/arks",
@@ -178,7 +176,7 @@ def test_reserve_ark_unauthorized_naan(client, mock_corelib):
 
 def test_reserve_ark_authorization_check_unavailable_is_retriable(client, mock_corelib):
     """Authorization read failures should not be reported as permission denial."""
-    mock_corelib.is_authorized_for_naan.side_effect = Exception("RPC timeout")
+    mock_corelib.get_authority_by_uuid.side_effect = TimeoutError("RPC timeout")
 
     response = client.post(
         "/api/v1/arks",
@@ -189,15 +187,14 @@ def test_reserve_ark_authorization_check_unavailable_is_retriable(client, mock_c
     )
 
     assert response.status_code == 503
-    assert "authorization check unavailable" in response.json()["detail"].lower()
-    assert "not authorized" not in response.json()["detail"].lower()
-    assert response.headers["X-DARK-Error-Code"] == "AUTHORIZATION_CHECK_UNAVAILABLE"
+    assert response.json()["detail"] == "AUTHORITY_STATUS_UNAVAILABLE"
+    assert response.headers["X-DARK-Error-Code"] == "AUTHORITY_STATUS_UNAVAILABLE"
     assert response.headers["X-DARK-Retryable"] == "true"
 
 
 def test_batch_reserve_authorization_check_unavailable_is_retriable(client, mock_corelib):
     """Batch authorization read failures should return a retriable error."""
-    mock_corelib.is_authorized_for_naan.side_effect = Exception("RPC timeout")
+    mock_corelib.get_authority_by_uuid.side_effect = TimeoutError("RPC timeout")
 
     response = client.post(
         "/api/v1/arks/batch",
@@ -209,9 +206,8 @@ def test_batch_reserve_authorization_check_unavailable_is_retriable(client, mock
     )
 
     assert response.status_code == 503
-    assert "authorization check unavailable" in response.json()["detail"].lower()
-    assert "not authorized" not in response.json()["detail"].lower()
-    assert response.headers["X-DARK-Error-Code"] == "AUTHORIZATION_CHECK_UNAVAILABLE"
+    assert response.json()["detail"] == "AUTHORITY_STATUS_UNAVAILABLE"
+    assert response.headers["X-DARK-Error-Code"] == "AUTHORITY_STATUS_UNAVAILABLE"
     assert response.headers["X-DARK-Retryable"] == "true"
 
 
