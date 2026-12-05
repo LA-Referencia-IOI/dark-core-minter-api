@@ -1,24 +1,43 @@
 """Fresh chain checks for mutations with no blockchain transaction backstop."""
 
 import logging
+from collections.abc import Mapping
 from functools import lru_cache
 from time import monotonic
 from uuid import uuid4
 
+from dark_core_lib.exceptions import ARKNotFoundError, AuthorityNotFoundError
+from dark_core_lib.services import AuthorityService
 from fastapi import Depends, HTTPException, Request
 from requests import exceptions as transport
 from web3 import Web3
-from dark_core_lib.exceptions import ARKNotFoundError, AuthorityNotFoundError
-from dark_core_lib.services import AuthorityService
-from app.utils.error_headers import dark_error_headers
-from app.dependencies import get_corelib_client
-from app.config import get_settings
-from app.middleware.auth import require_authority_identity
+from web3.exceptions import Web3RPCError
 
+from app.config import get_settings
+from app.dependencies import get_corelib_client
+from app.middleware.auth import require_authority_identity
+from app.utils.error_headers import dark_error_headers
 
 logger = logging.getLogger(__name__)
 RPC_TIMEOUT_SECONDS = 2
 RETRY_WINDOW_SECONDS = 3
+
+# Besu reuses these numeric codes for unrelated failures. Retry only exact
+# code/message pairs that identify a temporary failure of this latest-state read.
+_TRANSIENT_RPC_ERRORS = {
+    (-32603, "Timeout expired"),
+    (-32008, "Initial sync is still in progress"),
+    (-32000, "World state unavailable"),
+}
+_SAFE_RPC_ERRORS = _TRANSIENT_RPC_ERRORS | {
+    (-32603, "Internal error"),
+    (-32602, "Invalid params"),
+    (-32601, "Method not found"),
+    (-32604, "Method not enabled"),
+    (-32000, "Transaction processing could not be completed due to an exception"),
+    (3, "Execution reverted"),
+}
+_RPC_MESSAGES = {(code, message.casefold()): message for code, message in _SAFE_RPC_ERRORS}
 
 
 @lru_cache(maxsize=1)
@@ -36,7 +55,28 @@ def get_authority_reader(client=Depends(get_corelib_client)):
     return lambda authority_id: _authority_reader(client)(authority_id)
 
 
-def _is_transient(cause):
+def _rpc_diagnostic(cause):
+    if not isinstance(cause, Web3RPCError):
+        return None, None
+    response = cause.rpc_response
+    error = response.get("error") if isinstance(response, Mapping) else None
+    if not isinstance(error, Mapping):
+        return None, "RPC error response unavailable"
+    code = error.get("code")
+    if type(code) is not int or not -(2**31) <= code < 2**31:
+        code = None
+    message = error.get("message")
+    normalized = message.strip().casefold() if isinstance(message, str) else ""
+    # RPC error text and data can contain revert payloads or internal URLs.
+    # Emit only canonical node messages and discard free-form diagnostics.
+    if code == 3 and normalized.startswith("execution reverted:"):
+        return code, "Execution reverted"
+    return code, _RPC_MESSAGES.get((code, normalized), "Unrecognized RPC message (omitted)")
+
+
+def _is_transient(cause, rpc_diagnostic):
+    if isinstance(cause, Web3RPCError):
+        return rpc_diagnostic in _TRANSIENT_RPC_ERRORS
     if isinstance(cause, transport.HTTPError):
         return cause.response is not None and cause.response.status_code in {429, 502, 503, 504}
     if isinstance(cause, transport.SSLError):
@@ -46,6 +86,7 @@ def _is_transient(cause):
 
 def _live_authority(lookup, authority_id, method):
     started = monotonic()
+    request_id = None
     for attempt in (1, 2):
         try:
             return lookup(authority_id)
@@ -53,17 +94,20 @@ def _live_authority(lookup, authority_id, method):
             raise HTTPException(403, "AUTHORITY_NOT_FOUND") from exc
         except Exception as exc:
             cause = exc.__cause__ or exc
-            transient = _is_transient(cause)
-            if transient and attempt == 1 and monotonic() - started < RETRY_WINDOW_SECONDS:
-                continue
-            request_id = uuid4().hex
+            diagnostic = _rpc_diagnostic(cause)
+            transient = _is_transient(cause, diagnostic)
+            elapsed = monotonic() - started
+            retrying = transient and attempt == 1 and elapsed < RETRY_WINDOW_SECONDS
+            request_id = request_id or uuid4().hex
             logger.warning(
                 "Authority lookup failed request_id=%s method=%s exception_type=%s "
-                "cause_type=%s elapsed_ms=%.1f attempts=%d",
+                "cause_type=%s elapsed_ms=%.1f attempts=%d rpc_code=%s rpc_message=%r retrying=%s",
                 request_id, method, type(exc).__name__,
                 type(exc.__cause__).__name__ if exc.__cause__ is not None else "-",
-                (monotonic() - started) * 1000, attempt,
+                elapsed * 1000, attempt, *diagnostic, retrying,
             )
+            if retrying:
+                continue
             headers = dark_error_headers("AUTHORITY_STATUS_UNAVAILABLE", transient)
             headers["X-Request-ID"] = request_id
             raise HTTPException(503, "AUTHORITY_STATUS_UNAVAILABLE", headers=headers) from exc

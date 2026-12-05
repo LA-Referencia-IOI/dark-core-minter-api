@@ -6,10 +6,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from dark_core_lib.exceptions import AuthorityError
 from requests import Response
 from requests.exceptions import HTTPError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
+from web3.exceptions import Web3RPCError
 
 from app.database.models import ARKRecord, NoidCounter
 from app.models.states import ARKState
@@ -91,6 +93,56 @@ def test_unexpected_authority_failure_does_not_request_automatic_retry(client, m
     assert response.status_code == 503
     assert response.headers["X-DARK-Retryable"] == "false"
     assert mock_corelib.get_authority_by_uuid.call_count == 1
+
+
+def _rpc_failure(code, message):
+    error = {"code": code, "message": message, "data": "private RPC payload"}
+    upstream = Web3RPCError(repr(error), rpc_response={"jsonrpc": "2.0", "id": 0, "error": error})
+    wrapped = AuthorityError("private authority detail")
+    wrapped.__cause__ = upstream
+    return wrapped
+
+
+@pytest.mark.parametrize(
+    ("code", "message", "safe_message", "retryable"),
+    [
+        (-32603, "Timeout expired", "Timeout expired", True),
+        (-32008, "Initial sync is still in progress", "Initial sync is still in progress", True),
+        (-32000, "World state unavailable", "World state unavailable", True),
+        (-32603, "Internal error", "Internal error", False),
+        (-32602, "Invalid params", "Invalid params", False),
+        (-32005, "Number of requests exceeds max batch size", "Unrecognized RPC message (omitted)", False),
+        (-32000, "Timeout expired", "Unrecognized RPC message (omitted)", False),
+        (-32000, "World state unavailable\nprivate endpoint", "Unrecognized RPC message (omitted)", False),
+        (3, "execution reverted: private revert reason", "Execution reverted", False),
+    ],
+)
+def test_authority_json_rpc_failure(client, mock_corelib, test_db, caplog, code, message, safe_message, retryable):
+    mock_corelib.get_authority_by_uuid.side_effect = _rpc_failure(code, message)
+    response = _reserve_batch(client, "test-uuid", "12345", "oai:lab:rpc")
+    assert response.status_code == 503
+    assert response.headers["X-DARK-Retryable"] == str(retryable).lower()
+    attempts = 2 if retryable else 1
+    assert mock_corelib.get_authority_by_uuid.call_count == attempts
+    request_id = response.headers["X-Request-ID"]
+    assert caplog.text.count(f"request_id={request_id}") == attempts
+    assert f"rpc_code={code} rpc_message={safe_message!r}" in caplog.text
+    for private in ("private RPC payload", "private authority detail", "private endpoint", "private revert reason"):
+        assert private not in caplog.text and private not in response.text
+    assert test_db.query(ARKRecord).count() == test_db.query(NoidCounter).count() == 0
+
+
+def test_temporary_json_rpc_error_recovers_before_reservation(client, mock_corelib, test_db, caplog):
+    mock_corelib.get_authority_by_uuid.side_effect = [
+        _rpc_failure(-32000, "World state unavailable"),
+        SimpleNamespace(active=True),
+    ]
+    response = _reserve_batch(client, "test-uuid", "12345", "oai:lab:recovered")
+
+    assert response.status_code == 200
+    assert mock_corelib.get_authority_by_uuid.call_count == 2
+    assert "rpc_code=-32000 rpc_message='World state unavailable' retrying=True" in caplog.text
+    assert test_db.query(ARKRecord).count() == test_db.query(NoidCounter).one().next_value == 1
 
 
 def test_batch_reserve_repeated_client_item_returns_same_ark(client, test_db):
