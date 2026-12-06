@@ -25,7 +25,7 @@ from sqlalchemy import text
 
 from app.config import get_settings
 from app.database import close_db, init_db
-from app.database.connection import SessionLocal
+from app.database.connection import SessionLocal, get_engine
 from app.dependencies import (
     init_corelib_client,
     init_metadata_storage,
@@ -235,49 +235,53 @@ def _build_advisory_lock_key(worker_name: str) -> int:
 
 
 class _WorkerAdvisoryLock:
-    """Session-scoped PostgreSQL advisory lock held for worker lifetime."""
+    """Hold the worker's PostgreSQL session lock on a dedicated connection."""
 
     def __init__(self, key: int):
         self.key = key
-        self._db = None
+        self._connection = None
 
     def acquire(self) -> bool:
-        """Try to acquire advisory lock. Returns True when acquired."""
-        session_factory = SessionLocal()
-        db = session_factory()
+        """Reserve the connection and end the transaction after acquiring the lock."""
+        connection = get_engine().connect()
         try:
-            acquired = bool(
-                db.execute(
-                    text("SELECT pg_try_advisory_lock(:key)"),
-                    {"key": self.key},
-                ).scalar()
-            )
-            if acquired:
-                self._db = db
-                return True
+            acquired = bool(connection.execute(
+                text("SELECT pg_try_advisory_lock(:key)"), {"key": self.key}
+            ).scalar())
+            # The lock survives commit and the checked-out connection stays ours.
+            connection.commit()
         except Exception:
-            db.close()
+            # If commit failed, the backend may still hold the session lock.
+            connection.invalidate()
+            connection.close()
             raise
 
-        db.close()
-        return False
+        if acquired:
+            self._connection = connection
+        else:
+            connection.close()
+        return acquired
 
     def release(self) -> None:
-        """Release advisory lock and close dedicated lock session."""
-        if self._db is None:
+        """Unlock before returning the physical connection to the pool."""
+        connection = self._connection
+        if connection is None:
             return
+
+        self._connection = None
         try:
-            self._db.execute(
-                text("SELECT pg_advisory_unlock(:key)"),
-                {"key": self.key},
-            )
-            self._db.commit()
-        except Exception as e:
-            logger.warning(f"Failed to release advisory lock: {e}")
-            self._db.rollback()
+            if not connection.invalidated:
+                unlocked = connection.execute(
+                    text("SELECT pg_advisory_unlock(:key)"), {"key": self.key}
+                ).scalar()
+                if not unlocked:
+                    raise RuntimeError("Worker advisory lock ownership was lost")
+                connection.commit()
+        except Exception as exc:
+            logger.warning("Failed to release advisory lock: %s", exc)
+            connection.invalidate()
         finally:
-            self._db.close()
-            self._db = None
+            connection.close()
 
 
 def _persist_worker_heartbeat(
@@ -595,6 +599,7 @@ def run_worker(worker_kind: str = "chain") -> None:
     heartbeat_interval = max(1, get_settings().worker_heartbeat_interval_seconds)
     publisher: Optional[Any] = None
     advisory_lock: Optional[_WorkerAdvisoryLock] = None
+    owns_advisory_lock = False
     heartbeat_supervisor: Optional[_HeartbeatSupervisor] = None
     effective_chain_page_size = max(int(runtime.get("page_size", 1)), 1)
     healthy_capacity_cycles = 0
@@ -608,7 +613,8 @@ def run_worker(worker_kind: str = "chain") -> None:
         logger.info("Database initialized successfully")
         lock_key = _build_advisory_lock_key(worker_name)
         advisory_lock = _WorkerAdvisoryLock(lock_key)
-        if not advisory_lock.acquire():
+        owns_advisory_lock = advisory_lock.acquire()
+        if not owns_advisory_lock:
             raise RuntimeError(f"Worker advisory lock already held for {worker_name}")
         logger.info(f"Acquired PostgreSQL advisory lock for worker={worker_name} key={lock_key}")
 
@@ -880,16 +886,17 @@ def run_worker(worker_kind: str = "chain") -> None:
     except Exception as e:
         if heartbeat_supervisor is not None:
             heartbeat_supervisor.stop()
-        _persist_worker_heartbeat(
-            worker_name=worker_name,
-            instance_id=instance_id,
-            host=host,
-            pid=pid,
-            status="ERROR",
-            started_at=started_at,
-            publisher=publisher,
-            last_error=str(e)[:1000],
-        )
+        if owns_advisory_lock:
+            _persist_worker_heartbeat(
+                worker_name=worker_name,
+                instance_id=instance_id,
+                host=host,
+                pid=pid,
+                status="ERROR",
+                started_at=started_at,
+                publisher=publisher,
+                last_error=str(e)[:1000],
+            )
         logger.error(f"Worker startup/runtime failed: {e}")
         raise
 
@@ -899,15 +906,16 @@ def run_worker(worker_kind: str = "chain") -> None:
         if heartbeat_supervisor is not None:
             heartbeat_supervisor.stop()
 
-        _persist_worker_heartbeat(
-            worker_name=worker_name,
-            instance_id=instance_id,
-            host=host,
-            pid=pid,
-            status="STOPPED",
-            started_at=started_at,
-            publisher=publisher,
-        )
+        if owns_advisory_lock:
+            _persist_worker_heartbeat(
+                worker_name=worker_name,
+                instance_id=instance_id,
+                host=host,
+                pid=pid,
+                status="STOPPED",
+                started_at=started_at,
+                publisher=publisher,
+            )
         if worker_kind == "chain":
             shutdown_corelib_client()
         if worker_kind in {"metadata", "replication"}:

@@ -52,35 +52,59 @@ def test_build_advisory_lock_key_is_stable_and_in_range():
     assert 0 <= key_a <= 0x7FFFFFFFFFFFFFFF
 
 
-def test_worker_advisory_lock_acquire_and_release_success():
-    """Acquire should keep session open; release should unlock and close session."""
-    db = Mock()
-    db.execute.return_value = _ScalarResult(True)
-    session_factory = Mock(return_value=db)
-
-    with patch("app.main_worker.SessionLocal", return_value=session_factory):
-        lock = _WorkerAdvisoryLock(123)
-        assert lock.acquire() is True
-        db.close.assert_not_called()
-
-        lock.release()
-
-    assert db.execute.call_count == 2
-    db.commit.assert_called_once()
-    db.close.assert_called_once()
+@pytest.fixture
+def lock_connection():
+    connection = Mock(invalidated=False)
+    with patch("app.main_worker.get_engine") as engine:
+        engine.return_value.connect.return_value = connection
+        yield connection
 
 
-def test_worker_advisory_lock_acquire_failure_closes_session():
-    """Acquire should close session when advisory lock is already held."""
-    db = Mock()
-    db.execute.return_value = _ScalarResult(False)
-    session_factory = Mock(return_value=db)
+def test_worker_advisory_lock_acquire_and_release_success(lock_connection):
+    lock_connection.execute.return_value = _ScalarResult(True)
+    lock = _WorkerAdvisoryLock(123)
 
-    with patch("app.main_worker.SessionLocal", return_value=session_factory):
-        lock = _WorkerAdvisoryLock(456)
-        assert lock.acquire() is False
+    assert lock.acquire() is True
+    lock_connection.commit.assert_called_once()
+    lock_connection.close.assert_not_called()
 
-    db.close.assert_called_once()
+    lock.release()
+
+    assert lock_connection.execute.call_count == 2
+    assert lock_connection.commit.call_count == 2
+    lock_connection.close.assert_called_once()
+    lock_connection.invalidate.assert_not_called()
+
+
+def test_worker_advisory_lock_acquire_failure_closes_connection(lock_connection):
+    lock_connection.execute.return_value = _ScalarResult(False)
+    lock = _WorkerAdvisoryLock(456)
+
+    assert lock.acquire() is False
+    lock_connection.close.assert_called_once()
+
+
+def test_failed_lock_commit_discards_connection(lock_connection):
+    lock_connection.execute.return_value = _ScalarResult(True)
+    lock_connection.commit.side_effect = RuntimeError("connection error")
+    lock = _WorkerAdvisoryLock(123)
+
+    with pytest.raises(RuntimeError, match="connection error"):
+        lock.acquire()
+
+    lock_connection.invalidate.assert_called_once()
+    lock_connection.close.assert_called_once()
+
+
+def test_failed_worker_unlock_discards_connection(lock_connection):
+    lock_connection.execute.side_effect = [_ScalarResult(True), RuntimeError("connection error")]
+    lock = _WorkerAdvisoryLock(123)
+
+    assert lock.acquire() is True
+    lock.release()
+
+    lock_connection.invalidate.assert_called_once()
+    lock_connection.close.assert_called_once()
 
 
 def test_replication_worker_uses_its_own_runtime_identity_and_defaults():
@@ -139,18 +163,15 @@ def test_metadata_and_chain_progressively_back_off_empty_cycles():
     assert _progressive_idle_sleep_seconds("chain", 1, 10, 2, 10) == (2, 0, "sleep")
 
 
-def test_replication_pidfile_blocks_duplicate_local_process(tmp_path):
+def test_replication_pidfile_blocks_duplicate_local_process(tmp_path, monkeypatch):
     pid_file = tmp_path / "dark-core-replication-reconciler.pid"
+    pid_file.write_text(str(os.getpid() + 1), encoding="utf-8")
+    monkeypatch.setattr("app.main_worker._is_process_running", lambda pid: pid == os.getpid() + 1)
 
-    _acquire_worker_pid(pid_file)
-    try:
-        assert pid_file.exists()
-        with pytest.raises(RuntimeError, match="Worker already running"):
-            _acquire_worker_pid(pid_file)
-    finally:
-        _release_worker_pid(pid_file)
+    with pytest.raises(RuntimeError, match="Worker already running"):
+        _acquire_worker_pid(pid_file)
 
-    assert not pid_file.exists()
+    assert pid_file.read_text(encoding="utf-8") == str(os.getpid() + 1)
 
 
 def test_pidfile_with_reused_current_pid_is_replaced(tmp_path):
