@@ -58,3 +58,16 @@ published lifecycle against the deployed stack; unit tests are not that check.
 ## End-to-end testing
 
 Use the [notebook guide](https://github.com/LA-Referencia-IOI/dark-core-minter-api/blob/main/notebooks/README.md) with a disposable deployed stack for authority, reservation, publication and Resolver checks. Start with the [consolidated Minter notebook](../notebooks/minter_api_test.ipynb). The [archive](archive/README.md) records historical experiments and their scope.
+
+## Build the HTML documentation
+
+From the component root, install the documentation extras in the same Python
+environment as Minter and core-lib, then build with warnings treated as errors.
+
+```bash
+.venv/bin/python -m pip install -e '.[docs]'
+.venv/bin/sphinx-build -b html -W docs docs/_build/html
+```
+
+Open `docs/_build/html/architecture.html` to see the diagrams. The browser
+loads the pinned Mermaid module from jsDelivr.

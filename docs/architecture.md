@@ -52,7 +52,7 @@ The service is intentionally split into a few layers.
 
 ## 3. Runtime Topology
 
-```mermaid
+```{mermaid}
 flowchart LR
     Client["Client or Notebook"] --> API["FastAPI process"]
     API --> DB["PostgreSQL"]
@@ -98,7 +98,7 @@ Those singletons are created in [`app/dependencies.py`](../app/dependencies.py):
 
 `DARKCoreClient` is lazy: endpoints that require blockchain initialize it on demand, while DB-only endpoints and worker status can remain available during RPC outages. Alembic migrations are not part of normal startup and must be run explicitly.
 
-```mermaid
+```{mermaid}
 sequenceDiagram
     participant Main as "app/main.py"
     participant Config as "Settings"
@@ -125,7 +125,7 @@ controls on top of normal dependency init:
 - post-cycle sleep loop
 - heartbeat persistence, including a supervisor thread for long-running cycles
 
-```mermaid
+```{mermaid}
 flowchart TD
     A["worker process start"] --> B["create pidfile guard by worker name"]
     B --> C["init_db()"]
@@ -158,7 +158,7 @@ Reservation is deliberately not a blockchain operation. The goal is:
 
 ### Flow
 
-```mermaid
+```{mermaid}
 sequenceDiagram
     participant Client as "Client"
     participant API as "reserve_ark"
@@ -210,7 +210,7 @@ That gives us:
 
 ### Flow
 
-```mermaid
+```{mermaid}
 sequenceDiagram
     participant Client as "Client"
     participant API as "update_ark_metadata"
@@ -264,7 +264,7 @@ Storage writes and blockchain transactions have different failure modes, latency
 
 ### Metadata Persistence Cycle
 
-```mermaid
+```{mermaid}
 sequenceDiagram
     participant Supervisor as "worker loop"
     participant Worker as "MetadataPersistenceWorker"
@@ -316,7 +316,7 @@ See the [L2 checkpoint benchmark](archive/metadata-l2-checkpoint-20261130.md) fo
 
 ### Replication Reconciliation Cycle
 
-```mermaid
+```{mermaid}
 sequenceDiagram
     participant Supervisor as "worker loop"
     participant Worker as "ReplicationReconciliationWorker"
@@ -351,7 +351,7 @@ an assignment.
 
 ### Chain Publication Cycle
 
-```mermaid
+```{mermaid}
 sequenceDiagram
     participant Supervisor as "worker loop"
     participant Worker as "ChainPublisherWorker"
@@ -413,7 +413,7 @@ The concrete implementation of these steps is now shared through `dark_core_lib.
 
 The lifecycle enum is defined in [`app/models/states.py`](../app/models/states.py), but the business meaning comes from how API and worker cooperate.
 
-```mermaid
+```{mermaid}
 stateDiagram-v2
     [*] --> RESERVED: reserve
     RESERVED --> DRAFT: stage create
@@ -441,7 +441,7 @@ The minter relies on PostgreSQL semantics for most of its concurrency guarantees
 
 ### Summary
 
-```mermaid
+```{mermaid}
 flowchart LR
     A["NOID counter"] --> B["atomic counter allocation"]
     C["Pending worker work"] --> D["PostgreSQL advisory lock per ARK"]
@@ -496,7 +496,7 @@ and requires both CIDs to still equal the values it checked.
 
 Worker liveness is represented in the database through `worker_runtime_status`, not by inspecting process internals over IPC.
 
-```mermaid
+```{mermaid}
 sequenceDiagram
     participant Worker as "main_worker metadata/replication/chain"
     participant Repo as "WorkerRuntimeRepository"
@@ -567,7 +567,7 @@ remain set in production to avoid SQL statement logging.
 
 ## 11. Data Model
 
-```mermaid
+```{mermaid}
 erDiagram
     ARK_RECORDS {
         int id PK
@@ -664,7 +664,7 @@ deployment prerequisites and client integration reference.
 
 ### Monorepo Docker Deployment
 
-```mermaid
+```{mermaid}
 flowchart LR
     ENV["components/blockchain/dark-env"] --> NET["dark-net"]
     MINTER["components/services/dark-core-minter-api"] --> NET
