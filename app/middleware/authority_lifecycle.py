@@ -75,8 +75,11 @@ def _rpc_diagnostic(cause):
     return code, _RPC_MESSAGES.get((code, normalized), "Unrecognized RPC message (omitted)")
 
 
-def _is_transient(cause, rpc_diagnostic):
+def _is_transient(cause, rpc_diagnostic, *, checking_reservation):
     if isinstance(cause, Web3RPCError):
+        # This pre-reservation read cannot have allocated an identifier.
+        if checking_reservation and rpc_diagnostic == (-32603, "Internal error"):
+            return True
         return rpc_diagnostic in _TRANSIENT_RPC_ERRORS
     if isinstance(cause, transport.HTTPError):
         return cause.response is not None and cause.response.status_code in {429, 502, 503, 504}
@@ -85,7 +88,7 @@ def _is_transient(cause, rpc_diagnostic):
     return isinstance(cause, (TimeoutError, ConnectionError, transport.Timeout, transport.ConnectionError))
 
 
-def _live_authority(lookup, authority_id, method):
+def _live_authority(lookup, authority_id, method, *, checking_reservation=False):
     started = monotonic()
     request_id = None
     for attempt in (1, 2):
@@ -96,7 +99,7 @@ def _live_authority(lookup, authority_id, method):
         except Exception as exc:
             cause = exc.__cause__ or exc
             diagnostic = _rpc_diagnostic(cause)
-            transient = _is_transient(cause, diagnostic)
+            transient = _is_transient(cause, diagnostic, checking_reservation=checking_reservation)
             elapsed = monotonic() - started
             retrying = transient and attempt == 1 and elapsed < RETRY_WINDOW_SECONDS
             request_id = request_id or uuid4().hex
@@ -126,7 +129,7 @@ def require_reservation_permission(lookup, authority_id: str, naan: str) -> None
     if authorized:
         return
 
-    authority = _live_authority(lookup, authority_id, "POST")
+    authority = _live_authority(lookup, authority_id, "POST", checking_reservation=True)
     if not authority.active:
         raise HTTPException(403, "AUTHORITY_INACTIVE")
     # get_authority returns the current NAAN list with the active flag.

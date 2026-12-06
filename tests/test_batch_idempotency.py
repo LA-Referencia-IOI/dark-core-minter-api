@@ -141,7 +141,7 @@ def _rpc_failure(code, message):
         (-32603, "Timeout expired", "Timeout expired", True),
         (-32008, "Initial sync is still in progress", "Initial sync is still in progress", True),
         (-32000, "World state unavailable", "World state unavailable", True),
-        (-32603, "Internal error", "Internal error", False),
+        (-32603, "Internal error", "Internal error", True),
         (-32602, "Invalid params", "Invalid params", False),
         (-32005, "Number of requests exceeds max batch size", "Unrecognized RPC message (omitted)", False),
         (-32000, "Timeout expired", "Unrecognized RPC message (omitted)", False),
@@ -164,16 +164,26 @@ def test_authority_json_rpc_failure(client, mock_corelib, test_db, caplog, code,
     assert test_db.query(ARKRecord).count() == test_db.query(NoidCounter).count() == 0
 
 
-def test_temporary_json_rpc_error_recovers_before_reservation(client, mock_corelib, test_db, caplog):
+def test_internal_rpc_error_on_tombstone_is_not_retryable(client, mock_corelib):
+    mock_corelib.get_authority_by_uuid.side_effect = _rpc_failure(-32603, "Internal error")
+    response = client.delete("/api/v1/arks/ark:12345/example", headers={"X-DARK-Authority-Id": "test-uuid"})
+
+    assert response.status_code == 503
+    assert response.headers["X-DARK-Retryable"] == "false"
+    assert mock_corelib.get_authority_by_uuid.call_count == 1
+
+
+@pytest.mark.parametrize(("code", "message"), [(-32000, "World state unavailable"), (-32603, "Internal error")])
+def test_temporary_json_rpc_error_recovers_before_reservation(client, mock_corelib, test_db, caplog, code, message):
     mock_corelib.get_authority_by_uuid.side_effect = [
-        _rpc_failure(-32000, "World state unavailable"),
+        _rpc_failure(code, message),
         SimpleNamespace(active=True, naans=["12345"]),
     ]
     response = _reserve_batch(client, "test-uuid", "12345", "oai:lab:recovered")
 
     assert response.status_code == 200
     assert mock_corelib.get_authority_by_uuid.call_count == 2
-    assert "rpc_code=-32000 rpc_message='World state unavailable' retrying=True" in caplog.text
+    assert f"rpc_code={code} rpc_message={message!r} retrying=True" in caplog.text
     assert test_db.query(ARKRecord).count() == test_db.query(NoidCounter).one().next_value == 1
 
 

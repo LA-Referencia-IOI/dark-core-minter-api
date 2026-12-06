@@ -324,8 +324,10 @@ a transaction publishes an ARK.
 A transient RPC failure permits one more authority lookup. Each RPC request uses a two-second
 transport timeout, and the second lookup starts only within three seconds of the first.
 For JSON-RPC responses, only recognized Besu timeout, initial-sync and latest world-state
-errors qualify. Minter checks both the numeric code and the message because Besu reuses
-codes. The warning records the RPC code, a canonical message when recognized, the request
+errors qualify across authority checks. Reservation checks also retry the exact Besu
+response `-32603 / Internal error` before allocating any identifiers. Minter checks both
+the numeric code and the message because Besu reuses codes. The warning records the RPC
+code, a canonical message when recognized, the request
 ID and whether the lookup will retry. Free-form RPC messages and error data are omitted.
 An exhausted transient check returns HTTP 503 with `X-DARK-Error-Code: AUTHORITY_STATUS_UNAVAILABLE`,
 `X-DARK-Retryable: true` and a diagnostic `X-Request-ID`. The client may sign the same batch
