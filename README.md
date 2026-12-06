@@ -814,6 +814,20 @@ database for that override. PostgreSQL-specific concurrency/locking behavior
 requires a separate PostgreSQL integration run. The notebooks test the complete
 published lifecycle against the deployed stack; unit tests are not that check.
 
+### PostgreSQL index maintenance
+
+Revision `0005_drop_redundant_indexes` removes the non-unique indexes
+`ix_naan_name` and `ix_ark_metadata_ark_record_id`. The unique indexes
+`uq_naan_name` and `ark_metadata_ark_record_id_key` still cover the same columns
+and enforce both constraints. The PostgreSQL upgrade uses concurrent drops so
+the regular write path remains available, although the drops can wait for
+running transactions. The downgrade recreates the non-unique indexes in a
+transaction. Schedule a maintenance window for that rebuild on a live database.
+
+Revision `0006_index_replication_due` adds a partial PostgreSQL index for the
+first durability-queue sort key. Its concurrent upgrade can resume after an
+interrupted build. See the [Omarchy query plans and WAL measurements](docs/replication-index-omarchy.md).
+
 ### Reservation authorization validation (2026-12-05)
 
 The Omarchy lab used a disposable Besu 26.6.1 chain and PostgreSQL 15

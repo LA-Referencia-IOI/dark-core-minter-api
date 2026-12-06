@@ -18,7 +18,12 @@ def test_schema_migrations_form_one_upgrade_path():
     config = Config()
     config.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "alembic"))
     scripts = ScriptDirectory.from_config(config)
-    assert scripts.get_heads() == ["0004_remove_admin_coordination"]
+    assert scripts.get_heads() == ["0006_index_replication_due"]
     assert [revision.revision for revision in scripts.walk_revisions()] == [
-        "0004_remove_admin_coordination", "0003_authority_retirement", "0002_authority_request_nonces", "0001_initial_schema"
+        "0006_index_replication_due",
+        "0005_drop_redundant_indexes",
+        "0004_remove_admin_coordination",
+        "0003_authority_retirement",
+        "0002_authority_request_nonces",
+        "0001_initial_schema",
     ]

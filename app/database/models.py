@@ -139,7 +139,6 @@ class ARKRecord(Base):
     # Composite indexes for common queries
     __table_args__ = (
         UniqueConstraint("naan", "name", name="uq_naan_name"),
-        Index("ix_naan_name", "naan", "name"),
         Index("ix_state_authority", "state", "authority_id"),
         Index(
             "ix_ark_processing_queue",
@@ -154,6 +153,11 @@ class ARKRecord(Base):
             "id",
             postgresql_where=processing_status.in_([int(ProcessingStatus.READY), int(ProcessingStatus.WAITING)]),
         ),
+        Index(
+            "ix_ark_replication_due",
+            func.coalesce(next_action_at, updated_at),
+            postgresql_where=processing_stage == int(ProcessingStage.REPLICATION),
+        ).ddl_if(dialect="postgresql"),
         Index(
             "ix_ark_detail_active_rollup",
             "processing_stage",
@@ -276,7 +280,7 @@ class ARKMetadata(Base):
     __tablename__ = "ark_metadata"
     
     id = Column(Integer, primary_key=True, autoincrement=True)
-    ark_record_id = Column(Integer, ForeignKey("ark_records.id"), nullable=False, unique=True, index=True)
+    ark_record_id = Column(Integer, ForeignKey("ark_records.id"), nullable=False, unique=True)
     
     # Level 1 — minimal metadata (validated JSON from client)
     level1_json = Column(JSON, nullable=True)
