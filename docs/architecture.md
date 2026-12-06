@@ -1,6 +1,6 @@
 # dARK Core Minter API Architecture
 
-This document complements the main [README](../README.md). The README explains how to use and operate the service; this document focuses on how the minter is implemented internally, why it is structured this way, and which runtime guarantees it relies on.
+This document complements the main [README](https://github.com/LA-Referencia-IOI/dark-core-minter-api/blob/main/README.md). The README explains how to use and operate the service; this document focuses on how the minter is implemented internally, why it is structured this way, and which runtime guarantees it relies on.
 
 Language note: this document is intentionally maintained in English.
 
@@ -171,8 +171,10 @@ sequenceDiagram
     Client->>API: POST /api/v1/arks
     API->>API: enforce authority identity
     API->>Cache: authorization lookup
-    Cache->>Core: is_authorized_for_naan()
-    Core-->>Cache: boolean
+    opt No valid positive entry for authority and NAAN
+        Cache->>Core: Read authority from Besu
+        Core-->>Cache: Active status and authorized NAANs
+    end
     API->>Counter: allocate_next(namespace_key)
     Counter->>DB: update namespace counter
     DB-->>Counter: next counter
@@ -310,18 +312,7 @@ committed attempts as advanced, waiting or failed. A skipped ARK contributes
 nothing to those counts. Reproduce both interruptions locally with
 `pytest tests/test_store_write_retry.py -k retry_after_l2_acceptance`.
 
-**Lab measurement (2026-11-30).** Four alternating pairs of 50 unique ARKs
-per run used four concurrent metadata writes, 4 KiB L2 documents, PostgreSQL
-15.20 with synchronous commits, and a writable Store backed by two IPFS
-Cluster peers. The baseline was Minter `045a086`. Both workers issued 100
-successful Store writes per batch. The median metadata batch took 323 ms on
-the baseline and 333 ms with checkpointing. Median throughput changed from
-154.9 to 150.0 ARKs/s and the median per-run p95 from 36.1 to 36.4 ms per ARK.
-SQL counts per batch changed from 100 to 150 UPDATEs and 200 to 250 commits,
-with 301 SELECTs in both variants. The extra commit took 1.63 ms at the
-median and 3.07 ms at p95 across 200 observations. These times end at
-`AVAILABILITY`. The run covered metadata writes only.
-[Per-run measurements](measurements/metadata-l2-checkpoint-20261130.json) include SQL counts and individual checkpoint timings.
+See the [L2 checkpoint benchmark](archive/metadata-l2-checkpoint-20261130.md) for measured SQL cost.
 
 ### Replication Reconciliation Cycle
 
@@ -709,7 +700,7 @@ Some tradeoffs are intentional and worth documenting explicitly.
 
 If you are onboarding to the codebase, this order works well:
 
-1. [README.md](../README.md)
+1. [README.md](https://github.com/LA-Referencia-IOI/dark-core-minter-api/blob/main/README.md)
 2. [`app/main.py`](../app/main.py)
 3. [`app/api/arks.py`](../app/api/arks.py)
 4. [`app/repositories/ark_repository.py`](../app/repositories/ark_repository.py)
@@ -719,8 +710,7 @@ If you are onboarding to the codebase, this order works well:
 
 ## 16. Pinning and publication: implemented behavior
 
-Store API returns a CID once Cluster has accepted the `add`; it does not wait for
-the first pin to become visible. The `ReplicationReconciliationWorker` later
+Store returns a CID after accepting the write and handling the required pin assignment. The worker observes pin visibility separately. The `ReplicationReconciliationWorker` later
 observes the `queued`, `pinning` and `pinned` states of L1 and L2.
 
 While either first pin is missing, the ARK stays in `AVAILABILITY/WAITING`. When
@@ -728,14 +718,21 @@ both CIDs reach `REPLICATION_PUBLISH_AFTER_REPLICAS` it moves to `CHAIN/READY`.
 After a successful publication it continues in `REPLICATION` until both CIDs reach
 `REPLICATION_TARGET_REPLICAS`; only then is the local payload purged.
 
-The current selection uses pages of 100 ARKs, gives priority to availability and
-uses the remaining capacity for durability. CIDs are de-duplicated and queried in
-batches of up to 200. There is no quota-based split in this version.
-The reconciler treats Cluster allocation and confirmed pinning separately. An
-allocated CID is not promoted again merely because it remains `remote`,
-`queued`, or `pinning`; it is observed on the configured 5 minute, 15 minute,
-and hourly cadence. Runtime persistence is limited to four aggregate metrics
-per cycle and does not add promotion columns to ARK rows.
+The default page has 100 ARKs. Availability has priority and reserves room
+for due availability retries. Every due maintenance turn uses spare page slots
+for durability and takes one slot even when availability fills the page.
+With the default promotion budget of 100 CID, the durability selector caps
+each turn at 50 ARKs, including under `pin_everywhere`. Store status requests
+deduplicate CIDs and use batches of up to 200 CID. With a one-copy publication
+threshold, first-copy checks can use scoped observations. Durability requires
+a full observation for both CIDs, including CIDs shared across stages.
+
+The default five-second interval starts at selection for productive full
+maintenance pages. Mixed pages and incomplete or failed work wait the full
+interval after processing. Cluster manages assignments under `pin_everywhere`.
+Finite policies can request promotions within their budget when critical work
+permits. The default durability rechecks are scheduled at five minutes,
+15 minutes and then hourly.
 
 ### Idle durability observations
 
@@ -757,30 +754,3 @@ The virtual-clock regression in `tests/test_idle_sweep_schedule.py` schedules
 a check at 300 seconds and makes the second L2 copy visible at 20 seconds.
 With a 30-second sweep, the worker confirms at 30 seconds after two requests
 to Store. With the default settings, it confirms at 300 seconds after one request.
-
-### Publication cost for a 50-ARK page
-
-Run `python -m pytest -q -s tests/test_publication_batch.py::test_publish_page_of_50`
-with the corresponding core-lib installed. The test uses SQLite, an in-process
-Web3 provider and a test signer. It stages 25 creates and 25 updates for one
-authority and counts statements and RPC methods during one worker cycle.
-It signs 50 transactions and checks the final state of all 50 records.
-The provider returns a successful receipt on the first poll for every transaction.
-
-| Calls during one cycle | Before (Minter 5c09b00, core-lib 3dc7477) | With the signing projection and per-window gas price |
-| --- | ---: | ---: |
-| SQL SELECT for page preparation | 51 | 1 |
-| SQL SELECT for confirmation | 150 | 150 |
-| SQL UPDATE for confirmation | 50 | 50 |
-| eth_getTransactionCount (pending nonce) | 1 | 1 |
-| eth_gasPrice | 50 | 1 |
-| eth_sendRawTransaction | 50 | 50 |
-| eth_getTransactionReceipt | 50 | 50 |
-
-The signing query projects only the fields needed to prepare operations.
-Confirmation still rechecks each submitted record before updating it.
-Core-lib samples a new gas price for each signing window. An uncertain
-submission or receipt retains the existing stop-and-reconcile behavior.
-The counts exclude supervisor probes, authority credential lookup and
-PostgreSQL advisory lock statements. A live chain may require additional
-receipt polls.

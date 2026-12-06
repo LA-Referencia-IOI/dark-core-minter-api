@@ -6,6 +6,14 @@ dARK Core API Documentation
    :caption: Contents:
 
    api
+   architecture
+   security
+   noid
+   development
+   persistence
+   archive/README
+   reconcile-state-benchmark
+   replication-index-omarchy
 
 Indices and tables
 ==================

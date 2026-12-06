@@ -43,7 +43,9 @@ Use the docs in this order, depending on what you need:
 - [docs/security.md](docs/security.md): request authentication summary (signed
   Ed25519 mutations); the client integration guide lives in the
   [dark-deployer documentation](https://github.com/LA-Referencia-IOI/dark-deployer/tree/main/docs/minter-auth).
-- [notebooks/README.md](notebooks/README.md): notebook index and environment.
+- [Local development and tests](docs/development.md)
+- [PostgreSQL operations and migrations](docs/persistence.md)
+- [Historical experiments](docs/archive/README.md)
 - Sphinx sources: [docs/index.rst](docs/index.rst), [docs/api.rst](docs/api.rst).
 - Platform context: the dark-deployer
   [architecture](https://github.com/LA-Referencia-IOI/dark-deployer/blob/main/docs/architecture.md)
@@ -514,23 +516,6 @@ The worker uses two protections:
 - local pidfile guard
 - PostgreSQL session advisory lock derived from each worker runtime name. The worker commits the acquisition transaction and keeps the physical connection checked out until shutdown. PostgreSQL releases the lock if the connection ends.
 
-### Worker lock validation (2026-12-06)
-
-An isolated PostgreSQL 15 instance on Omarchy ran the real
-`python -m app.main_worker chain` command in separate containers. The lab applied
-the existing migrations and used an internal Docker network without a chain endpoint.
-
-| Check | Observation |
-| --- | --- |
-| First worker holds its lock | PostgreSQL reported `idle` with `xact_start IS NULL` while `pg_locks` showed the granted advisory lock. |
-| Second worker starts with the same runtime name | The process exited with status 1 and reported that the lock was held. The incumbent heartbeat kept its instance ID. |
-| First worker receives SIGTERM | The worker exited with status 0 and its lock disappeared. A third process acquired it on another PostgreSQL session. |
-
-The full pytest run returned 297 passed, 17 skipped and zero failures.
-The integration and pytest log SHA-256 values were
-`4334d70e8ff1c51ed6d35d13569ca538f673d5141e9f4d9a4bc7f203f1c7cd45`
-and `8eba5fbc42b27673a5cc0db1d6fecfd547ad9bc774055da4823daac816d429b5`.
-
 ### Publish Concurrency Strategy
 
 ```mermaid
@@ -757,102 +742,9 @@ erDiagram
     }
 ```
 
-## Quick Start
-
-### Local development (including a checkout inside `dark-deployer`)
-
-From this component's root, use a separate Python 3.14 environment:
-
-```bash
-python3.14 -m venv .venv
-.venv/bin/python -m pip install -e '.[dev]'
-.venv/bin/python -m pip install -e ../dark-core-lib
-source .venv/bin/activate
-```
-
-The sibling `dark-core-lib` checkout is required. Do not install several APIs
-into the controller environment: they each contain a package named `app`.
-Run the commands below from **this component directory**. Set the documented
-runtime configuration first; installing Python packages does not start the
-chain, Store or databases. The [platform onboarding guide](https://github.com/LA-Referencia-IOI/dark-deployer/blob/main/docs/developer-onboarding.md)
-provides the complete local stack, internal Docker endpoints and a working-tree
-Resolver example. Keep component tests in this isolated environment.
-
-### Run API and Worker Manually
-
-```bash
-# Run schema migrations explicitly before starting API/workers
-python -m app.database migrate
-
-# API
-uvicorn app.main:app --host 0.0.0.0 --port 8001 --reload
-
-# Metadata worker
-python -m app.main_worker metadata
-
-# Replication reconciliation worker
-python -m app.main_worker replication
-
-# Chain worker
-python -m app.main_worker chain
-
-# Legacy chain-worker status helper
-dark-core-worker-status
-```
-
-## Tests
-
-From this component directory, after installing the isolated dev environment:
-
-```bash
-.venv/bin/python -m pytest
-```
-
-The default test database is a temporary SQLite file. `TEST_DATABASE_URL`
-overrides it, and fixtures drop/recreate the test schema: use only a disposable
-database for that override. PostgreSQL-specific concurrency/locking behavior
-requires a separate PostgreSQL integration run. The notebooks test the complete
-published lifecycle against the deployed stack; unit tests are not that check.
-
-### PostgreSQL index maintenance
-
-Revision `0005_drop_redundant_indexes` removes the non-unique indexes
-`ix_naan_name` and `ix_ark_metadata_ark_record_id`. The unique indexes
-`uq_naan_name` and `ark_metadata_ark_record_id_key` still cover the same columns
-and enforce both constraints. The PostgreSQL upgrade uses concurrent drops so
-the regular write path remains available, although the drops can wait for
-running transactions. The downgrade recreates the non-unique indexes in a
-transaction. Schedule a maintenance window for that rebuild on a live database.
-
-Revision `0006_index_replication_due` adds a partial PostgreSQL index for the
-first durability-queue sort key. Its concurrent upgrade can resume after an
-interrupted build. See the [Omarchy query plans and WAL measurements](docs/replication-index-omarchy.md).
-
-### Reservation authorization validation (2026-12-05)
-
-The Omarchy lab used a disposable Besu 26.6.1 chain and PostgreSQL 15
-database on an internal Docker network. The integration harness used the
-reservation HTTP endpoint and the Authority and dARK contract artifacts.
-
-| Check | Observed |
-| --- | --- |
-| Drop the HTTP response after PostgreSQL commits | Repeating the request with the original authority, NAAN and client item ID returned the same ARK. The database held one row and the counter advanced once. |
-| Revoke the NAAN while the positive cache entry is valid | Besu included the revocation in block 6. The publication transaction reverted in block 7 and the contract recorded zero ARKs. |
-| Retry a reservation after the fixed 60-second deadline | The API read Besu again, returned HTTP 403 and allocated no identifier. There was one authorization lookup before expiry and one after expiry. |
-
-The focused Minter run used the component's core-lib dependency and returned
-92 passed for `test_batch_idempotency.py`, `test_persistence.py`,
-`test_auth_cache.py`, `test_error_headers.py` and `test_signed_auth.py`.
-The full run returned 294 passed, 17 skipped and one failure in
-`test_replication_pidfile_blocks_duplicate_local_process`. The previous
-revision reproduced the same failure in the same container.
-
-Raw lab log SHA-256
-`2f6d19a5168f06725f0b34a05f4ce75aa19db584abef3e85326287bec50d368c`.
-Focused pytest log SHA-256
-`cd960faf44b11150b6e25c9ab047b0fecc8d8c16118e8d55bf5996431c54f647`.
-
 ## Deployment
+
+Follow the [PostgreSQL migration guide](docs/persistence.md) before updating the service.
 
 dark-core-minter-api is deployed by the [dark-deployer](https://github.com/LA-Referencia-IOI/dark-deployer) from an operator inventory (format `dark-operator-inventory` v3; see the [inventory reference](https://github.com/LA-Referencia-IOI/dark-deployer/blob/main/examples/operator-inventory/README.md)). The deployer resolves the inventory, renders one Docker Compose project per machine and applies it through guided operations (`./deploy.sh operation plan`, `apply`, `resume`; see the [deployer documentation](https://github.com/LA-Referencia-IOI/dark-deployer/blob/main/docs/deployer.md)). The image is built from this repository at the branch declared in the inventory (`overrides.components`; default `main`). Runtime environment variables are generated from the inventory, not edited by hand. There is no standalone docker-compose file in this component.
 
@@ -911,6 +803,9 @@ The app prefers `.env.integration` over `.env`.
 | `REPLICATION_WORKER_CONCURRENCY` | Concurrent replication checks/repairs | `2` |
 | `REPLICATION_WORKER_SLEEP_SECONDS` | Legacy worker sleep setting; normal queue observations use the global idle interval | `30` |
 | `REPLICATION_STATUS_BATCH_SIZE` | Maximum unique CIDs per Store API status batch | `200` |
+| `REPLICATION_PROMOTION_BATCH_SIZE` | Maximum CID promotions per maintenance turn. Also bounds the selected durability page to half that budget, rounded up | `100` |
+| `REPLICATION_MAINTENANCE_CYCLE_SECONDS` | Interval between durability turns | `5` |
+| `REPLICATION_IDLE_SWEEP_INTERVAL_SECONDS` | Optional early durability checks on empty maintenance turns. Zero disables them | `0` |
 | `REPLICATION_IDLE_SLEEP_SECONDS` | Global sleep when no due replication work exists | `2` |
 | `REPLICATION_WORKER_STORAGE_RETRY_SECONDS` | Pause while metadata storage is unavailable | `10` |
 | `REPLICATION_WORKER_RUNTIME_NAME` | Reconciler heartbeat, PID and advisory-lock identity | `replication-reconciler` |
@@ -1020,26 +915,6 @@ Once the service is running:
 - ReDoc: `http://localhost:8001/redoc`
 - Health: `http://localhost:8001/health`
 - Worker status: `http://localhost:8001/api/v1/worker/status`
-
-## Notebooks
-
-The notebooks directory contains both focused notebooks and a simpler consolidated integration notebook.
-
-- [notebooks/minter_api_test.ipynb](notebooks/minter_api_test.ipynb)
-  - recommended single entry notebook for end-to-end testing
-- [notebooks/minter_01_smoke_authority.ipynb](notebooks/minter_01_smoke_authority.ipynb)
-- [notebooks/minter_02_reserve_validation.ipynb](notebooks/minter_02_reserve_validation.ipynb)
-- [notebooks/minter_03_update_metadata_formats.ipynb](notebooks/minter_03_update_metadata_formats.ipynb)
-- [notebooks/minter_04_tombstone_missing.ipynb](notebooks/minter_04_tombstone_missing.ipynb)
-- [notebooks/minter_05_batch_concurrency.ipynb](notebooks/minter_05_batch_concurrency.ipynb)
-- [notebooks/minter_06_worker_publish_update.ipynb](notebooks/minter_06_worker_publish_update.ipynb)
-- [notebooks/minter_07_chain_import_optional.ipynb](notebooks/minter_07_chain_import_optional.ipynb)
-- [notebooks/minter_08_resolver_end_to_end.ipynb](notebooks/minter_08_resolver_end_to_end.ipynb)
-  - simple direct-HTTP flow from authority creation to resolver lookup
-- `notebooks/dark_e2e_authority_to_resolver.ipynb` at the dark-deployer repo root
-  - repo-level end-to-end notebook from authority creation to resolver lookup
-
-See [notebooks/README.md](notebooks/README.md) for execution notes and environment variables.
 
 ## Troubleshooting
 
