@@ -560,6 +560,13 @@ and storage probes; `?detail=full` combines both. The workload and process
 views are separate. `no_progress_cycles` and `stalled_suspected` are reported
 from the worker heartbeat for a live worker.
 
+In `workload` and `full`, read `configuration.replication.pin_everywhere`
+alongside `publish_after_replicas` and `target_replicas`. This boolean reports
+the API's configured allocation policy. It does not verify Cluster or count
+copies. The API and replication worker must use the same settings. Clients
+reading older responses should treat a missing flag as unknown. Queue sizes
+and threshold values cannot identify the policy.
+
 Worker heartbeats are emitted by a lightweight supervisor thread, so a full chain batch can take longer than `WORKER_HEARTBEAT_STALE_AFTER_SECONDS` without incorrectly marking the worker stale.
 
 Replication heartbeats also expose four bounded last-cycle aggregates:

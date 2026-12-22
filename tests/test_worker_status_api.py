@@ -2,7 +2,10 @@
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from app.api import worker as worker_api
+from app.config import Settings
 from app.database.models import ARKRecord, WorkerRuntimeStatus
 from app.models.processing import ProcessingStage, ProcessingStatus, ProcessingWaitReason
 from app.models.states import ARKState
@@ -21,8 +24,28 @@ def test_simple_status_reads_heartbeats_only(client, monkeypatch):
 
     response = client.get("/api/v1/worker/status")
     assert response.status_code == 200
+    assert "configuration" not in response.json()
     assert response.json()["source"] == "db_heartbeat"
     assert set(response.json()["workers"]) == {"metadata", "replication", "chain"}
+
+
+@pytest.mark.parametrize("everywhere", [True, False])
+def test_worker_status_reports_configured_policy_independently_of_thresholds(client, monkeypatch, everywhere):
+    monkeypatch.setenv("REPLICATION_PIN_EVERYWHERE", str(everywhere).lower())
+    monkeypatch.setenv("REPLICATION_PUBLISH_AFTER_REPLICAS", "2")
+    monkeypatch.setenv("REPLICATION_TARGET_REPLICAS", "4")
+    settings = Settings(_env_file=None)
+    monkeypatch.setattr(worker_api, "get_settings", lambda: settings)
+
+    for detail in ("workload", "full"):
+        response = client.get("/api/v1/worker/status", params={"detail": detail})
+        assert response.status_code == 200
+        policy = response.json()["configuration"]["replication"]
+        assert policy["pin_everywhere"] is everywhere
+        assert policy["publish_after_replicas"] == 2
+        assert policy["target_replicas"] == 4
+
+    assert "configuration" not in client.get("/api/v1/worker/status?detail=infrastructure").json()
 
 
 def test_full_status_separates_process_and_workload(client, test_db):

@@ -544,6 +544,31 @@ full result intentionally remains bounded: one aggregate per stage/status/wait
 reason, plus the earliest next action, permanent failures, infrastructure
 probes, and the recorded last cycle.
 
+### Interpreting replication status
+
+Both `detail=workload` and `detail=full` report the configured
+`configuration.replication.pin_everywhere` boolean. Its value comes from
+`REPLICATION_PIN_EVERYWHERE` in the API process. The deployer supplies the same
+setting to the worker. Reading this field adds no query or remote probe.
+
+- With `true`, Cluster manages pinning on all peers. Minter checks the
+  publication threshold and durability target for both L1 and L2.
+- With `false`, the worker may also request increases in allocation. Critical
+  work can defer those requests while durability checks continue.
+- With the flag absent, the allocation policy is unknown.
+
+`workload.replication.by_stage` separates `availability` from `replication`.
+Within each group `ready_now` includes due retries and `waiting` counts future
+turns. `arks_awaiting_durability` counts published ARKs awaiting confirmation.
+A pending check cannot establish which peers already have the blocks.
+`maintenance_blocked_by` reports critical backlog, not a stopped worker.
+
+`workers.replication.replication_metrics` summarizes the last reported
+cycle by observed CID. Specifically, `confirmed_cids` met or
+exceeded the target, and `pending_cids` fell short in that observation.
+A scoped first-copy observation can be a lower bound. Neither counter is a
+count of missing blocks across the network.
+
 ## Logging Policy
 
 API and worker processes write to stdout by default so the deployment runtime

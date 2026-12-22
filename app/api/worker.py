@@ -293,6 +293,8 @@ def get_worker_status(detail: str = Query("simple", pattern="^(simple|workload|i
                     settings.replication_durability_second_recheck_seconds,
                     settings.replication_durability_max_recheck_seconds,
                 ],
+                # The same thresholds can apply to either allocation policy.
+                "pin_everywhere": settings.replication_pin_everywhere,
                 "publish_after_replicas": settings.replication_publish_after_replicas,
                 "target_replicas": settings.replication_target_replicas,
             },
