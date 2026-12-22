@@ -25,7 +25,8 @@ with patch("app.main.build_core_client", return_value=chain), patch(
     data = info.json()
     assert data["title"] == "Océanos"
     assert data["target"] == target
-    assert data["authors"] is None and data["year"] is None
+    # Public info omits optional fields absent from the deposited record.
+    assert "authors" not in data and "year" not in data
     original = client.get(path, params={"metadata": "original"})
     original.raise_for_status()
     assert original.headers["content-type"].split(";")[0] == "application/xml"
