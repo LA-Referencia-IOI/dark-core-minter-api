@@ -320,7 +320,7 @@ class ReplicationReconciliationWorker(_Stats):
         metadata_storage: MetadataStorage,
         page_size: int = 50,
         concurrency: int = 2,
-        first_pin_recheck_seconds: int = 15,
+        first_pin_recheck_seconds: int = 3,
         first_pin_second_recheck_seconds: int = 60,
         first_pin_max_recheck_seconds: int = 300,
         durability_recheck_seconds: int = 300,
@@ -379,6 +379,42 @@ class ReplicationReconciliationWorker(_Stats):
         self._recent_statuses: dict[str, tuple[datetime, Any]] = {}
         self._init_stats()
         self.stats.update(idle_sweep_batches=0, idle_sweep_cids=0, idle_sweep_completed=0)
+
+        self._stage: ProcessingStage | None = None
+        self.durability_worker: ReplicationReconciliationWorker | None = None
+        self._completed_stats = self.stats.copy()
+
+    @classmethod
+    def for_worker(cls, metadata_storage: MetadataStorage, **options: Any) -> ReplicationReconciliationWorker:
+        """Split the existing execution budget only for independent observations."""
+        primary = cls(metadata_storage, **options)
+        # Finite allocations and idle sweeps require a shared view of pending work.
+        if (not primary.pin_everywhere or primary.publish_after != 1
+                or primary.concurrency < 2 or primary._sweep_interval):
+            return primary
+
+        # Each cycle owns its timers, status cache and database sessions. In
+        # particular, a scoped first-copy result cannot satisfy a durability check.
+        primary.concurrency -= 1
+        primary._stage = ProcessingStage.AVAILABILITY
+        options["concurrency"] = 1
+        secondary = cls(metadata_storage, **options)
+        secondary._stage = ProcessingStage.REPLICATION
+        primary.durability_worker = secondary
+        return primary
+
+    def runtime_stats(self) -> dict[str, Any]:
+        """Report one completed cycle and cumulative counters across both loops."""
+        if self.durability_worker is None:
+            return self.stats.copy()
+        first = self._completed_stats
+        second = self.durability_worker._completed_stats
+        latest = max((first, second), key=lambda s: s["last_run_at"] or datetime.min)
+        result = latest.copy()
+        for key in ("total_processed", "total_succeeded", "total_failed",
+                    "total_deferred", "total_permanent_failures"):
+            result[key] = first[key] + second[key]
+        return result
 
     def _update_promotion_budget(self, pressure_percent: float) -> int:
         """Size the next durability promotion using only this cycle's sample."""
@@ -569,9 +605,7 @@ class ReplicationReconciliationWorker(_Stats):
                             current_metadata.replication_observation_count or 0
                         ) + 1
                         current_metadata.replication_observation_count = observations
-                        # First-pin propagation is the critical path, but
-                        # still uses 15 s -> 1 min -> 5 min rather than a
-                        # continuous Cluster polling loop.
+                        # Back off unless the pin changes state or makes progress.
                         current.processing_status = int(ProcessingStatus.WAITING)
                         current.next_action_at = self._first_pin_wait_at(observations)
                         current.processing_wait_reason = int(reason)
@@ -605,12 +639,13 @@ class ReplicationReconciliationWorker(_Stats):
                 return result
             except Exception as exc:
                 db.rollback()
-                # Reconciliation is deliberately endless; it never creates a terminal failure.
+                # An unavailable Store is different from a healthy pin still propagating.
+                # Preserve the previous backoff during outages, including durability reads.
                 repo.defer_processing_retry(
                     ark,
                     f"replication reconciliation failed: {exc}",
                     int(ProcessingErrorCode.REPLICATION_UNAVAILABLE),
-                    delay_seconds=self.first_pin_recheck_seconds,
+                    delay_seconds=max(15, self.first_pin_recheck_seconds),
                 )
                 db.commit()
                 self._error(ark, f"replication reconciliation failed: {exc}")
@@ -674,7 +709,11 @@ class ReplicationReconciliationWorker(_Stats):
     def _select_page(
         self, repo: ARKRepository
     ) -> tuple[list[ReconciliationCandidate], list[ReconciliationCandidate], bool]:
-        first = repo.get_reconciliation_candidates(self.page_size, int(ProcessingStage.AVAILABILITY))
+        first = []
+        if self._stage != ProcessingStage.REPLICATION:
+            first = repo.get_reconciliation_candidates(self.page_size, int(ProcessingStage.AVAILABILITY))
+        if self._stage == ProcessingStage.AVAILABILITY:
+            return first, [], False
         if self._first_pin_owed and first:
             # With a single slot, give a displaced first pin the next turn.
             self._first_pin_owed = False
@@ -718,7 +757,7 @@ class ReplicationReconciliationWorker(_Stats):
             completed = self._idle_sweep(sweep) if sweep else 0
             # A productive batch may continue at the next empty maintenance turn.
             self._next_sweep = monotonic() + (0 if completed else self._sweep_interval)
-        mode = "first_pin"
+        mode = "maintenance" if self._stage == ProcessingStage.REPLICATION else "first_pin"
         if durability:
             mode = "mixed" if first else "maintenance"
         self.stats["last_reconciliation_mode"] = mode
@@ -912,15 +951,23 @@ class ReplicationReconciliationWorker(_Stats):
         if durability and not productive_page:
             self._next_maintenance_poll = monotonic() + self.maintenance_cycle_seconds
         self._finish(started, before)
+        # Publish a single snapshot so the heartbeat never mixes partial cycles.
+        if self._stage is not None:
+            self._completed_stats = self.stats.copy()
 
     def next_wake_plan(self, runtime: dict[str, Any]) -> tuple[int, str] | None:
         """Return a bounded, due-aware sleep decision for the worker loop."""
+        if self._stage == ProcessingStage.REPLICATION:
+            return self._maintenance_delay(), "maintenance_paced"
         db = SessionLocal()()
         try:
             repository = ARKRepository(db)
             due = repository.get_reconciliation_candidates(1, int(ProcessingStage.AVAILABILITY))
             if due:
                 return 0, "continue_due_work"
+            if self._stage == ProcessingStage.AVAILABILITY:
+                # A due durability row must never wake this loop.
+                return self.idle_sleep_seconds, "availability_idle"
             if repository.get_reconciliation_candidates(1, int(ProcessingStage.REPLICATION)):
                 delay = self._maintenance_delay()
                 return delay, "maintenance_paced"
@@ -1307,9 +1354,9 @@ class ARKPublisher(_Stats):
             metadata_storage=metadata_storage,
             page_size=page_size,
             concurrency=1,
-            first_pin_recheck_seconds=15,
-            first_pin_second_recheck_seconds=60,
-            first_pin_max_recheck_seconds=300,
+            first_pin_recheck_seconds=get_settings().replication_first_pin_recheck_seconds,
+            first_pin_second_recheck_seconds=get_settings().replication_first_pin_second_recheck_seconds,
+            first_pin_max_recheck_seconds=get_settings().replication_first_pin_max_recheck_seconds,
             durability_recheck_seconds=300,
             durability_second_recheck_seconds=900,
             durability_max_recheck_seconds=3600,

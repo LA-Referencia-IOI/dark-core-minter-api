@@ -91,8 +91,8 @@ class Settings(BaseSettings):
     replication_worker_concurrency: int = 2
     replication_worker_sleep_seconds: int = 2
     # First-pin confirmation controls the critical path to Chain.  It is
-    # deliberately sparse: 15 seconds, then one minute, then five minutes.
-    replication_first_pin_recheck_seconds: int = 15
+    # checked early once, then after one minute and five minutes.
+    replication_first_pin_recheck_seconds: int = 3
     replication_first_pin_second_recheck_seconds: int = 60
     replication_first_pin_max_recheck_seconds: int = 300
     # Final durability is asynchronous Cluster maintenance.  Once requested,

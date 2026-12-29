@@ -15,6 +15,7 @@ import socket
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import FrameType
@@ -194,7 +195,8 @@ def _extract_runtime_stats(publisher: Optional[Any]) -> Dict[str, Any]:
             "last_replication_batch_latency_ms": 0,
         }
 
-    raw_stats = publisher.stats
+    raw_stats = (publisher.runtime_stats() if isinstance(publisher, ReplicationReconciliationWorker)
+                 else publisher.stats)
     return {
         "total_processed": int(raw_stats.get("total_processed", 0) or 0),
         "total_succeeded": int(raw_stats.get("total_succeeded", 0) or 0),
@@ -574,6 +576,17 @@ class _HeartbeatSupervisor:
                 logger.warning(f"Worker heartbeat supervisor failed: {e}")
 
 
+def _run_durability(worker: ReplicationReconciliationWorker, runtime: dict) -> None:
+    """Observe published ARKs on their own clock under the process advisory lock."""
+    while not _shutdown_event.is_set():
+        if check_metadata_storage_health(worker.storage)["available"]:
+            worker.run_publish_cycle()
+            delay, _ = worker.next_wake_plan(runtime)
+        else:
+            delay = _storage_pause_sleep_seconds(runtime)
+        _shutdown_event.wait(delay)
+
+
 def run_worker(worker_kind: str = "chain") -> None:
     """
     Run one worker process.
@@ -586,6 +599,7 @@ def run_worker(worker_kind: str = "chain") -> None:
         logger.warning(f"{worker_kind} worker is disabled. Exiting worker process.")
         return
 
+    durability_pool = durability_task = None
     acquired_pid = False
     worker_name = runtime["worker_name"]
     pid_file = Path(f"/tmp/dark-core-{worker_name}.pid")
@@ -639,7 +653,7 @@ def run_worker(worker_kind: str = "chain") -> None:
                     backoff_base=runtime["backoff_base"],
                 )
             else:
-                publisher = ReplicationReconciliationWorker(
+                publisher = ReplicationReconciliationWorker.for_worker(
                     metadata_storage=metadata_storage,
                     page_size=runtime["page_size"],
                     concurrency=runtime["concurrency"],
@@ -731,6 +745,12 @@ def run_worker(worker_kind: str = "chain") -> None:
             heartbeat_callback=persist_current_heartbeat,
         )
         heartbeat_supervisor.start()
+
+        if worker_kind == "replication" and publisher.durability_worker is not None:
+            durability_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="durability")
+            durability_task = durability_pool.submit(_run_durability, publisher.durability_worker, runtime)
+            # Do not let a failed background loop leave an apparently healthy process.
+            durability_task.add_done_callback(lambda _: _shutdown_event.set())
 
         empty_cycle_count = 0
         while not _shutdown_event.is_set():
@@ -883,6 +903,8 @@ def run_worker(worker_kind: str = "chain") -> None:
             persist_current_heartbeat()
             _wait_with_heartbeats(sleep_seconds, heartbeat_interval, persist_current_heartbeat)
 
+        if durability_task is not None:
+            durability_task.result()
     except Exception as e:
         if heartbeat_supervisor is not None:
             heartbeat_supervisor.stop()
@@ -902,6 +924,10 @@ def run_worker(worker_kind: str = "chain") -> None:
 
     finally:
         logger.info(f"Shutting down dARK Core {worker_kind} worker...")
+        if durability_pool is not None:
+            # Join before closing Store or releasing the shared advisory lock.
+            _shutdown_event.set()
+            durability_pool.shutdown(wait=True)
 
         if heartbeat_supervisor is not None:
             heartbeat_supervisor.stop()

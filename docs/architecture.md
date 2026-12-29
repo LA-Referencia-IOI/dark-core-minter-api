@@ -343,7 +343,7 @@ sequenceDiagram
 ```
 
 `pin_queued` and `pinning` are normal Cluster progress. Each ARK receives a
-persisted per-ARK audit time: first pins are revisited after 15 seconds, one
+persisted per-ARK audit time: first pins are revisited after 3 seconds, one
 minute and then five minutes; post-publication durability is revisited after
 five minutes, fifteen minutes and then hourly. Repairs are attempted only with
 evidence of a real Cluster error or missing pin, never while Cluster still owns
@@ -743,14 +743,36 @@ both CIDs reach `REPLICATION_PUBLISH_AFTER_REPLICAS` it moves to `CHAIN/READY`.
 After a successful publication it continues in `REPLICATION` until both CIDs reach
 `REPLICATION_TARGET_REPLICAS`; only then is the local payload purged.
 
-The default page has 100 ARKs. Availability has priority and reserves room
-for due availability retries. Every due maintenance turn uses spare page slots
-for durability and takes one slot even when availability fills the page.
-With the default promotion budget of 100 CID, the durability selector caps
-each turn at 50 ARKs, including under `pin_everywhere`. Store status requests
-deduplicate CIDs and use batches of up to 200 CID. With a one-copy publication
-threshold, first-copy checks can use scoped observations. Durability requires
-a full observation for both CIDs, including CIDs shared across stages.
+### Independent availability and durability checks
+
+The replication process runs independent loops when `REPLICATION_PIN_EVERYWHERE`
+is enabled, publication requires one replica, worker concurrency is at least
+two and the idle sweep is off. One reconciliation slot is dedicated to
+durability. The others serve availability. Both loops share one advisory
+lock and one Store client. Each owns its SQL sessions, cache and clock.
+Their heartbeat sums cumulative counters and reports the most recently
+completed cycle. The foreground sleep deadline describes availability.
+An unexpected failure in either loop stops the process. Shutdown waits
+for outstanding work before closing Store and releasing the lock.
+
+Availability selects up to 100 ARKs by default. It asks Store for first-copy
+evidence for both CIDs. If either is still propagating, the first retry
+becomes eligible after 3 seconds. Actual pickup also depends on polling
+and load. Subsequent waits are 60 and 300 seconds unless the pin changes
+state or makes progress. Incomplete responses and infrastructure errors
+retain at least 15 seconds of backoff. An existing database deadline survives
+a restart or configuration change.
+
+Durability selects up to 50 ARKs with the default promotion budget of
+100 CIDs. It always requires full observations of L1 and L2, including
+CIDs shared with availability. First-copy evidence cannot authorize a purge.
+Each loop batches up to 200 unique CIDs per request. Store's default budget
+allows two concurrent first-copy observations and four full observations.
+Full observations can borrow unused first-copy slots.
+
+Other configurations retain shared turns so finite promotions and idle
+sweeps still see critical work. Due durability uses spare page slots and
+takes one even on a full page. Shared CIDs receive a full observation.
 
 The default five-second interval starts at selection for productive full
 maintenance pages. Mixed pages and incomplete or failed work wait the full

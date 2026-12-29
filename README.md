@@ -64,18 +64,28 @@ When both CIDs have at least `REPLICATION_PUBLISH_AFTER_REPLICAS` confirmed
 the replication worker continues observing until both CIDs reach
 `REPLICATION_TARGET_REPLICAS`; only then are local payloads purged.
 
-The current selector uses pages of 100 by default and batches up to 200 unique
-CIDs. First-pin work has priority. Once per maintenance interval, due
-durability checks use spare slots in the same page. When the page is full,
-one slot goes to durability. With a page of one, the next turn goes to a
-waiting first pin. Both queues share the same batched status requests.
+With `REPLICATION_PIN_EVERYWHERE=true`, a publication threshold of one,
+at least two reconciliation slots and idle sweeps disabled, the replication
+worker runs two independent loops under one process lock. One slot checks
+published ARKs for durability. The remaining slots check first copies for
+publication. A slow global observation can therefore overlap new first-copy
+checks. Each loop has a separate cache and batches up to 200 unique CIDs.
+The default page sizes are 100 ARKs for availability and 50 for durability.
+
+Other configurations retain shared turns. Due durability work uses spare
+page slots and gets one slot even on a full page. On a one-slot page, the
+next turn goes to a waiting first pin.
+
 For a full page devoted to durability, the interval starts at selection when
 all checks succeed and at least one ARK reaches its target. Other ARKs in the
 page can still be waiting for replicas. Mixed or short pages, errors and pages
 with zero confirmations get a full interval after processing.
-A persisted per-ARK schedule avoids polling
-Cluster continuously: first pins use 15 s, 1 min and then 5 min; final
-durability uses 5 min, 15 min and then hourly.
+
+A pending first copy is checked again after 3 seconds, then 1 minute and
+then every 5 minutes by default. Final durability checks use 5 minutes,
+15 minutes and then hourly. The worker respects the next check already
+stored for an ARK across restarts. An unavailable Store or an incomplete
+observation retains at least 15 seconds of error backoff.
 
 With finite replication, Store requests one initial Cluster allocation. After
 publication, the replication worker promotes existing pins to the configured
@@ -810,6 +820,9 @@ The app prefers `.env.integration` over `.env`.
 | `REPLICATION_WORKER_ENABLED` | Enable IPFS replication reconciliation worker | `true` |
 | `REPLICATION_WORKER_PAGE_SIZE` | Retained metadata records checked per cycle | `100` |
 | `REPLICATION_WORKER_CONCURRENCY` | Concurrent replication checks/repairs | `2` |
+| `REPLICATION_FIRST_PIN_RECHECK_SECONDS` | First scheduled availability retry in seconds | `3` |
+| `REPLICATION_FIRST_PIN_SECOND_RECHECK_SECONDS` | Second availability retry in seconds | `60` |
+| `REPLICATION_FIRST_PIN_MAX_RECHECK_SECONDS` | Subsequent availability retries in seconds | `300` |
 | `REPLICATION_WORKER_SLEEP_SECONDS` | Legacy worker sleep setting; normal queue observations use the global idle interval | `30` |
 | `REPLICATION_STATUS_BATCH_SIZE` | Maximum unique CIDs per Store API status batch | `200` |
 | `REPLICATION_PROMOTION_BATCH_SIZE` | Maximum CID promotions per maintenance turn. Also bounds the selected durability page to half that budget, rounded up | `100` |

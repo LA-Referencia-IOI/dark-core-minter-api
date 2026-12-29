@@ -303,3 +303,38 @@ def test_heartbeat_supervisor_emits_heartbeats_during_long_cycle():
 
     with heartbeat_lock:
         assert heartbeat_count >= 2
+
+
+@pytest.mark.parametrize("failing_cycle", ["durability", "availability"])
+def test_split_worker_joins_both_cycles_before_unlock(monkeypatch, failing_cycle):
+    from app import main_worker as main
+
+    for name in ("init_db", "close_db", "_persist_worker_heartbeat", "_acquire_worker_pid",
+                 "_release_worker_pid", "_HeartbeatSupervisor", "init_metadata_storage"):
+        monkeypatch.setattr(main, name, Mock())
+    monkeypatch.setattr(main.signal, "signal", Mock())
+    monkeypatch.setattr(main, "_shutdown_event", threading.Event())
+    monkeypatch.setattr(main, "check_metadata_storage_health", lambda _: {"available": True})
+    monkeypatch.setattr(main.get_settings(), "replication_pin_everywhere", True)
+    lock = Mock()
+    monkeypatch.setattr(main, "_WorkerAdvisoryLock", Mock(return_value=lock))
+    log = []
+    lock.release.side_effect = lambda: log.append("unlock")
+    monkeypatch.setattr(main, "shutdown_metadata_storage", lambda: log.append("close"))
+    both_started = threading.Barrier(2)
+
+    def cycle(self):
+        name = "availability" if self.durability_worker else "durability"
+        both_started.wait(timeout=3)
+        if name == failing_cycle:
+            raise RuntimeError(name)
+        assert main._shutdown_event.wait(3)
+        log.append(name)
+
+    monkeypatch.setattr(main.ReplicationReconciliationWorker, "run_publish_cycle", cycle)
+    monkeypatch.setattr(main.ReplicationReconciliationWorker, "next_wake_plan", lambda *_: (1, "test"))
+    with pytest.raises(RuntimeError, match=failing_cycle):
+        main.run_worker("replication")
+    lock.acquire.assert_called_once()
+    survivor = "durability" if failing_cycle == "availability" else "availability"
+    assert log == [survivor, "close", "unlock"]

@@ -249,3 +249,133 @@ def test_shared_and_durability_cids_always_use_full_status(test_db_engine, monke
         assert db.query(ARKRecord).filter_by(name="old").one().processing_stage == ProcessingStage.REPLICATION
         expected = ProcessingStage.CHAIN if threshold == 1 else ProcessingStage.AVAILABILITY
         assert db.query(ARKRecord).filter_by(name="fresh").one().processing_stage == expected
+
+
+@pytest.mark.parametrize("everywhere,threshold,concurrency,sweep", [
+    (False, 1, 2, 0), (True, 2, 2, 0), (True, 1, 1, 0), (True, 1, 2, 30),
+])
+def test_shared_turns_for_policies_that_need_coordination(
+    monkeypatch, everywhere, threshold, concurrency, sweep,
+):
+    monkeypatch.setattr(publisher.get_settings(), "replication_idle_sweep_interval_seconds", sweep)
+    worker = publisher.ReplicationReconciliationWorker.for_worker(
+        Mock(), pin_everywhere=everywhere, publish_after_replicas=threshold, concurrency=concurrency,
+    )
+    assert worker.durability_worker is None
+    assert worker.concurrency == concurrency
+    repo = Mock()
+    repo.get_reconciliation_candidates.return_value = []
+    worker._select_page(repo)
+    assert [call.args[1] for call in repo.get_reconciliation_candidates.call_args_list] == [
+        ProcessingStage.AVAILABILITY, ProcessingStage.REPLICATION,
+    ]
+
+
+def test_slow_durability_does_not_block_first_copies(test_db_engine, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: lambda: Session(test_db_engine))
+    monkeypatch.setattr(publisher, "acquire_ark_lock", lambda _: Session(test_db_engine))
+    started, release = Event(), Event()
+
+    class Storage:
+        def get_replication_statuses(self, cids):
+            assert set(cids) == {"old-l1", "shared"}
+            started.set()
+            assert release.wait(5)
+            return {cid: SimpleNamespace(status="pinned", total_replicas=2) for cid in cids}
+
+        def get_scoped_statuses(self, cids, *, first_copy_cids):
+            assert set(first_copy_cids) == set(cids)
+            return {cid: SimpleNamespace(status="pinned", total_replicas=1) for cid in cids}
+
+    with Session(test_db_engine) as db:
+        enqueue(db, "old", published=True)
+        db.flush()
+        db.query(ARKMetadata).update({ARKMetadata.original_cid: "shared"})
+        db.commit()
+
+    worker = publisher.ReplicationReconciliationWorker.for_worker(
+        Storage(), page_size=1, concurrency=2, pin_everywhere=True,
+    )
+    durability = worker.durability_worker
+    assert worker.concurrency == durability.concurrency == 1
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(durability.run_publish_cycle)
+        try:
+            assert started.wait(3)
+            for name in ("early", "later"):
+                with Session(test_db_engine) as db:
+                    enqueue(db, name)
+                    db.flush()
+                    db.query(ARKMetadata).filter_by(original_cid=f"{name}-l2").update(
+                        {ARKMetadata.original_cid: "shared"}
+                    )
+                    db.commit()
+                worker.run_publish_cycle()
+                with Session(test_db_engine) as db:
+                    assert db.query(ARKRecord).filter_by(name=name).one().processing_stage == ProcessingStage.CHAIN
+                    old = db.query(ARKRecord).filter_by(name="old").one()
+                    assert db.query(ARKMetadata).filter_by(ark_record_id=old.id).one().original_content
+            assert worker.next_wake_plan({})[0] == worker.idle_sleep_seconds
+            assert worker.runtime_stats()["total_succeeded"] == 2
+        finally:
+            release.set()
+        future.result()
+    assert worker.runtime_stats()["total_succeeded"] == 3
+    assert worker.runtime_stats()["last_reconciliation_purged"] == 1
+    assert durability.next_wake_plan({})[0] > 0
+    with Session(test_db_engine) as db:
+        old = db.query(ARKRecord).filter_by(name="old").one()
+        assert old.processing_stage == ProcessingStage.COMPLETE
+        assert db.query(ARKMetadata).filter_by(ark_record_id=old.id).one().original_content is None
+
+
+def test_default_first_retry_is_persisted_and_respected_after_restart(test_db_engine, monkeypatch):
+    now = publisher._now()
+    monkeypatch.setattr(publisher, "_now", lambda: now)
+    monkeypatch.setattr(ark_repository, "_utc_now", lambda: now)
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: lambda: Session(test_db_engine))
+    monkeypatch.setattr(publisher, "acquire_ark_lock", lambda _: Session(test_db_engine))
+    with Session(test_db_engine) as db:
+        enqueue(db, "new")
+        db.commit()
+    storage = Mock()
+    storage.get_replication_statuses.side_effect = lambda cids: {
+        cid: SimpleNamespace(status="queued", total_replicas=0) for cid in cids
+    }
+    assert publisher.get_settings().replication_first_pin_recheck_seconds == 3
+    for attempt, seconds in enumerate((3, 60, 300), 1):
+        worker = publisher.ReplicationReconciliationWorker.for_worker(storage, pin_everywhere=True)
+        worker.run_publish_cycle()
+        with Session(test_db_engine) as db:
+            row = db.query(ARKRecord).one()
+            assert row.processing_stage == ProcessingStage.AVAILABILITY
+            assert row.next_action_at == now + timedelta(seconds=seconds)
+        now += timedelta(seconds=seconds - 1)
+        worker.run_publish_cycle()
+        assert storage.get_replication_statuses.call_count == attempt
+        now += timedelta(seconds=1)
+
+
+def test_unavailable_store_keeps_backoff_for_both_loops(test_db_engine, monkeypatch):
+    now = publisher._now()
+    monkeypatch.setattr(ark_repository, "_utc_now", lambda: now)
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: lambda: Session(test_db_engine))
+    monkeypatch.setattr(publisher, "acquire_ark_lock", lambda _: Session(test_db_engine))
+    with Session(test_db_engine) as db:
+        enqueue(db, "new")
+        enqueue(db, "old", published=True)
+        db.commit()
+    storage = Mock()
+    storage.get_replication_statuses.side_effect = TimeoutError("offline")
+    worker = publisher.ReplicationReconciliationWorker.for_worker(storage, pin_everywhere=True)
+    worker.run_publish_cycle()
+    worker.durability_worker.run_publish_cycle()
+    assert worker.runtime_stats()["total_failed"] == 2
+    with Session(test_db_engine) as db:
+        for record in db.query(ARKRecord):
+            assert record.next_action_at == now + timedelta(seconds=15)
+            assert record.processing_status == ProcessingStatus.WAITING
+        assert all(m.original_content for m in db.query(ARKMetadata))
