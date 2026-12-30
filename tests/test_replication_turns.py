@@ -359,6 +359,60 @@ def test_default_first_retry_is_persisted_and_respected_after_restart(test_db_en
         now += timedelta(seconds=1)
 
 
+@pytest.mark.parametrize(("scenario", "duration", "delay"), [
+    ("complete", 2.25, 0.75),
+    ("complete", 3.25, 0),
+    ("partial", 1.25, 5),
+    ("missing", 1.25, 5),
+    ("pressure", 1.25, 5),
+    ("peer-error", 1.25, 5),
+    ("timeout", 1.25, 5),
+    ("short", 1.25, 5),
+    ("empty", 0, 5),
+])
+def test_short_interval_only_for_complete_independent_pages(
+    test_db_engine, monkeypatch, scenario, duration, delay,
+):
+    clock = 100.0
+    monkeypatch.setattr(publisher, "monotonic", lambda: clock)
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: lambda: Session(test_db_engine))
+    monkeypatch.setattr(publisher, "acquire_ark_lock", lambda _: Session(test_db_engine))
+    count = {"short": 1, "empty": 0}.get(scenario, 2)
+    with Session(test_db_engine) as db:
+        for i in range(count):
+            enqueue(db, f"old-{i}", published=True)
+        db.commit()
+
+    def observe(cids):
+        nonlocal clock
+        clock += duration
+        if scenario == "timeout":
+            raise TimeoutError("offline")
+        observed = {cid: SimpleNamespace(total_replicas=2, status="pinned") for cid in cids}
+        if scenario == "missing":
+            del observed["old-1-l2"]
+        elif scenario == "partial":
+            observed["old-1-l2"].total_replicas = 1
+        elif scenario == "pressure":
+            observed["old-1-l2"].queued_replicas = 1
+        elif scenario == "peer-error":
+            observed["old-1-l2"].error_replicas = 1
+        return observed
+
+    storage = Mock()
+    storage.get_replication_statuses.side_effect = observe
+    worker = publisher.ReplicationReconciliationWorker.for_worker(
+        storage, page_size=2, concurrency=2, pin_everywhere=True, maintenance_cycle_seconds=3,
+    ).durability_worker
+    worker.run_publish_cycle()
+    assert worker.next_wake_plan({}) == (delay, "maintenance_paced")
+    if delay:
+        clock += delay - 0.01
+        worker.run_publish_cycle()
+    assert storage.get_replication_statuses.call_count == int(count > 0)
+    storage.ensure_replication.assert_not_called()
+
+
 def test_unavailable_store_keeps_backoff_for_both_loops(test_db_engine, monkeypatch):
     now = publisher._now()
     monkeypatch.setattr(ark_repository, "_utc_now", lambda: now)

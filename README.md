@@ -76,10 +76,16 @@ Other configurations retain shared turns. Due durability work uses spare
 page slots and gets one slot even on a full page. On a one-slot page, the
 next turn goes to a waiting first pin.
 
-For a full page devoted to durability, the interval starts at selection when
-all checks succeed and at least one ARK reaches its target. Other ARKs in the
-page can still be waiting for replicas. Mixed or short pages, errors and pages
-with zero confirmations get a full interval after processing.
+For independent durability checks, set `REPLICATION_MAINTENANCE_CYCLE_SECONDS=3`
+to target one full page every three seconds. The loop counts work time and
+waits only for the remaining fraction. Pages never overlap. This cadence
+requires every ARK to reach its target without queued, pinning or error
+reports. Otherwise the loop waits at least five seconds after processing.
+An empty queue is polled no faster than every five seconds.
+
+Shared turns retain their existing policy. A full maintenance page can keep
+its start deadline if at least one ARK completes and all observations succeed.
+Mixed, short or unsuccessful pages wait a full interval after processing.
 
 A pending first copy is checked again after 3 seconds, then 1 minute and
 then every 5 minutes by default. Final durability checks use 5 minutes,
@@ -826,7 +832,7 @@ The app prefers `.env.integration` over `.env`.
 | `REPLICATION_WORKER_SLEEP_SECONDS` | Legacy worker sleep setting; normal queue observations use the global idle interval | `30` |
 | `REPLICATION_STATUS_BATCH_SIZE` | Maximum unique CIDs per Store API status batch | `200` |
 | `REPLICATION_PROMOTION_BATCH_SIZE` | Maximum CID promotions per maintenance turn. Also bounds the selected durability page to half that budget, rounded up | `100` |
-| `REPLICATION_MAINTENANCE_CYCLE_SECONDS` | Interval between durability turns | `5` |
+| `REPLICATION_MAINTENANCE_CYCLE_SECONDS` | Start interval for productive durability turns, in seconds | `5` |
 | `REPLICATION_IDLE_SWEEP_INTERVAL_SECONDS` | Optional early durability checks on empty maintenance turns. Zero disables them | `0` |
 | `REPLICATION_IDLE_SLEEP_SECONDS` | Global sleep when no due replication work exists | `2` |
 | `REPLICATION_WORKER_STORAGE_RETRY_SECONDS` | Pause while metadata storage is unavailable | `10` |

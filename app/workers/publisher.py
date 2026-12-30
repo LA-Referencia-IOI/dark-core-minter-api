@@ -703,8 +703,11 @@ class ReplicationReconciliationWorker(_Stats):
 
         return completed
 
-    def _maintenance_delay(self) -> int:
-        return max(0, ceil(self._next_maintenance_poll - monotonic()))
+    def _maintenance_delay(self) -> float:
+        remaining = max(0.0, self._next_maintenance_poll - monotonic())
+        # The independent loop waits directly on an Event. Rounding each
+        # wait to whole seconds wastes a substantial part of a short cycle.
+        return remaining if self._stage == ProcessingStage.REPLICATION else ceil(remaining)
 
     def _select_page(
         self, repo: ARKRepository
@@ -725,13 +728,20 @@ class ReplicationReconciliationWorker(_Stats):
         slots = max(1, self.page_size - len(first))
         limit = min(slots, (self.promotion_batch_size + 1) // 2)
         durability = repo.get_reconciliation_candidates(limit, int(ProcessingStage.REPLICATION))
-        self._next_maintenance_poll = monotonic() + self.maintenance_cycle_seconds
+        self._next_maintenance_poll = monotonic() + self._maintenance_pause()
         self._first_pin_owed = self.page_size == 1 and bool(first and durability)
         full_maintenance_page = not first and len(durability) == limit
         return first[:self.page_size - len(durability)], durability, full_maintenance_page
 
+    def _maintenance_pause(self) -> int:
+        # A shorter productive interval must not increase idle or retry traffic.
+        if self._stage == ProcessingStage.REPLICATION:
+            return max(5, self.maintenance_cycle_seconds)
+        return self.maintenance_cycle_seconds
+
     def run_publish_cycle(self) -> None:
         started, before = self._start()
+        cycle_start = monotonic()
         db = SessionLocal()()
         try:
             repo = ARKRepository(db)
@@ -948,14 +958,19 @@ class ReplicationReconciliationWorker(_Stats):
             full_maintenance_page and totals["checked"] == len(durability)
             and totals["purged"] > 0 and not (totals["failed"] or promotion_failures or error_cids)
         )
-        if durability and not productive_page:
+        if durability and self._stage == ProcessingStage.REPLICATION:
+            if productive_page and totals["purged"] == len(durability) and not pressured_cids:
+                self._next_maintenance_poll = cycle_start + self.maintenance_cycle_seconds
+            else:
+                self._next_maintenance_poll = monotonic() + self._maintenance_pause()
+        elif durability and not productive_page:
             self._next_maintenance_poll = monotonic() + self.maintenance_cycle_seconds
         self._finish(started, before)
         # Publish a single snapshot so the heartbeat never mixes partial cycles.
         if self._stage is not None:
             self._completed_stats = self.stats.copy()
 
-    def next_wake_plan(self, runtime: dict[str, Any]) -> tuple[int, str] | None:
+    def next_wake_plan(self, runtime: dict[str, Any]) -> tuple[float, str] | None:
         """Return a bounded, due-aware sleep decision for the worker loop."""
         if self._stage == ProcessingStage.REPLICATION:
             return self._maintenance_delay(), "maintenance_paced"

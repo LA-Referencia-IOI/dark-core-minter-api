@@ -774,8 +774,15 @@ Other configurations retain shared turns so finite promotions and idle
 sweeps still see critical work. Due durability uses spare page slots and
 takes one even on a full page. Shared CIDs receive a full observation.
 
-The default five-second interval starts at selection for productive full
-maintenance pages. Mixed pages and incomplete or failed work wait the full
+The independent loop measures `REPLICATION_MAINTENANCE_CYCLE_SECONDS` (default
+5) between starts of full, fully confirmed pages. At 3 seconds, a 2.25-second
+cycle leaves 0.75 seconds to wait. Work never overlaps within the loop.
+Incomplete pages, queued or pinning replicas, and errors require the full
+interval after processing, with a five-second minimum. The same floor applies
+to idle polling. This setting does not advance individual retry deadlines.
+
+Shared turns count work time for full maintenance pages where at least one
+ARK completes and observations succeed. Otherwise they wait the configured
 interval after processing. Cluster manages assignments under `pin_everywhere`.
 Finite policies can request promotions within their budget when critical work
 permits. The default durability rechecks are scheduled at five minutes,
