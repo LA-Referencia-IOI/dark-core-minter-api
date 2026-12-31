@@ -287,3 +287,32 @@ def test_replication_unassigned_authority_returns_cycle_counters(engine, monkeyp
     assert result['failed'] == 1
     with Session(engine) as db:
         assert ARKRepository(db).get_by_ark(ARK).processing_status == int(ProcessingStatus.FAILED)
+
+
+def test_unknown_does_not_mask_stalled_replication_in_heartbeat(engine, monkeypatch):
+    from app import main_worker
+    from app.database.models import WorkerRuntimeStatus
+    from app.workers import publisher
+
+    seed(engine)
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: lambda: Session(engine))
+    monkeypatch.setattr(main_worker, "SessionLocal", lambda: lambda: Session(engine))
+    storage = Mock()
+    storage.get_replication_statuses.return_value = {
+        "l1": SimpleNamespace(status="pinned", total_replicas=2),
+        "l2": SimpleNamespace(status="unknown", total_replicas=0),
+    }
+    worker = ReplicationReconciliationWorker(storage, pin_everywhere=True)
+    heartbeat = dict(worker_name="replication-reconciler", instance_id="test", host="test",
+                     pid=1, status="RUNNING", started_at=publisher._now(), publisher=worker)
+    main_worker._persist_worker_heartbeat(**heartbeat)
+    worker.run_publish_cycle()
+    main_worker._persist_worker_heartbeat(**heartbeat)
+    with Session(engine) as db:
+        runtime = db.query(WorkerRuntimeStatus).one()
+        assert runtime.consecutive_no_progress_cycles == 1
+        assert runtime.total_failed == 0
+        assert runtime.last_reconciliation_waiting == 1
+        record = ARKRepository(db).get_by_ark(ARK)
+        assert record.processing_wait_reason == ProcessingWaitReason.STORAGE_BACKOFF
+        assert record.processing_error_code == ProcessingErrorCode.REPLICATION_UNAVAILABLE

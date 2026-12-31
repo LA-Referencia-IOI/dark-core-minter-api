@@ -67,6 +67,7 @@ class WorkerRuntimeRepository:
         total_succeeded: int = 0,
         total_failed: int = 0,
         total_permanent_failures: int = 0,
+        last_reconciliation_incomplete: int = 0,
     ) -> WorkerRuntimeStatus:
         """
         Create or update worker runtime status row.
@@ -136,7 +137,9 @@ class WorkerRuntimeRepository:
         record.last_error = last_error
         attempted = int(last_cycle_processed or 0)
         if worker_name and last_reconciliation_at is not None:
-            progress = int(last_reconciliation_advanced or 0) + int(last_reconciliation_waiting or 0) + int(last_reconciliation_repaired or 0)
+            # Only a confirmed wait (e.g. pinning) proves Store is making progress.
+            observed_waits = max(0, int(last_reconciliation_waiting or 0) - last_reconciliation_incomplete)
+            progress = int(last_reconciliation_advanced or 0) + observed_waits + int(last_reconciliation_repaired or 0)
         else:
             progress = int(last_cycle_succeeded or 0)
         record.consecutive_no_progress_cycles = (

@@ -433,3 +433,69 @@ def test_unavailable_store_keeps_backoff_for_both_loops(test_db_engine, monkeypa
             assert record.next_action_at == now + timedelta(seconds=15)
             assert record.processing_status == ProcessingStatus.WAITING
         assert all(m.original_content for m in db.query(ARKMetadata))
+
+
+@pytest.mark.parametrize(("published", "delay", "unknown_levels"), [
+    (False, 3, ("L1",)),
+    (True, 3, ("L2",)),
+    (True, 21, ("L1", "L2")),
+])
+def test_unknown_is_one_deferral_and_retries_on_schedule(
+    test_db_engine, monkeypatch, caplog, published, delay, unknown_levels,
+):
+    now = publisher._now()
+    start = now
+    monkeypatch.setattr(publisher, "monotonic", lambda: (now - start).total_seconds())
+    monkeypatch.setattr(publisher, "_now", lambda: now)
+    monkeypatch.setattr(ark_repository, "_utc_now", lambda: now)
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: lambda: Session(test_db_engine))
+    monkeypatch.setattr(publisher, "acquire_ark_lock", lambda _: Session(test_db_engine))
+    caplog.set_level("DEBUG", logger=publisher.__name__)
+    with Session(test_db_engine) as db:
+        enqueue(db, "item", published=published)
+        meta = db.query(ARKMetadata).one()
+        meta.level1_replica_count = meta.level2_replica_count = int(published)
+        db.commit()
+
+    storage = Mock()
+    worker = publisher.ReplicationReconciliationWorker.for_worker(
+        storage, pin_everywhere=True, first_pin_recheck_seconds=delay,
+    )
+    loop = worker.durability_worker if published else worker
+    pinned = SimpleNamespace(status="pinned", total_replicas=2)
+    unknown = SimpleNamespace(status="unknown", total_replicas=0)
+    storage.get_replication_statuses.return_value = {
+        f"item-{level.lower()}": unknown if level in unknown_levels else pinned
+        for level in ("L1", "L2")
+    }
+    loop.run_publish_cycle()
+    stats = worker.runtime_stats()
+    assert stats["total_deferred"] == stats["last_reconciliation_waiting"] == 1
+    assert stats["total_failed"] == stats["last_reconciliation_failed"] == 0
+    assert not stats["recent_errors"]
+    assert "deferred_arks=1" in caplog.text
+    assert f"levels={','.join(unknown_levels)} reason=unknown" in caplog.text
+    due = now + timedelta(seconds=max(15, delay))
+    with Session(test_db_engine) as db:
+        row = db.query(ARKRecord).one()
+        meta = db.query(ARKMetadata).one()
+        assert row.next_action_at == due
+        assert row.processing_status == ProcessingStatus.WAITING
+        assert row.processing_error_code == 200
+        assert row.processing_attempt_count == 0
+        assert meta.level1_replica_count == meta.level2_replica_count == int(published)
+        assert meta.original_content == "retained" and meta.payload_purged_at is None
+    # Poll one maintenance interval early, then again exactly at the deadline.
+    now = due - timedelta(seconds=5)
+    loop.run_publish_cycle()
+    storage.get_replication_statuses.assert_called_once()
+    now = due
+    storage.get_replication_statuses.return_value = {"item-l1": pinned, "item-l2": pinned}
+    loop.run_publish_cycle()
+    assert storage.get_replication_statuses.call_count == 2
+    assert worker.runtime_stats()["total_succeeded"] == 1
+    assert worker.runtime_stats()["total_deferred"] == 1
+    with Session(test_db_engine) as db:
+        row = db.query(ARKRecord).one()
+        assert row.processing_stage == (ProcessingStage.COMPLETE if published else ProcessingStage.CHAIN)
+    storage.ensure_replication.assert_not_called()

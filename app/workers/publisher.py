@@ -484,6 +484,7 @@ class ReplicationReconciliationWorker(_Stats):
             if db is None:
                 return {**result, "checked": 0}
             repo = ARKRepository(db)
+            retry_delay = max(15, self.first_pin_recheck_seconds)
             try:
                 record = repo.get_by_ark(ark)
                 if (
@@ -519,10 +520,26 @@ class ReplicationReconciliationWorker(_Stats):
                 level1_status = statuses.get(level1_cid)
                 if level2_status is None or level1_status is None:
                     raise ValueError("Store API batch status omitted a CID")
-                if str(level1_status.status).lower() == "unknown" or str(level2_status.status).lower() == "unknown":
-                    # Store API returns partial batch results. Requeue only
-                    # this ARK instead of failing unrelated CIDs in the page.
-                    raise TimeoutError("Store API did not complete this CID observation")
+                incomplete = [
+                    level for level, status in (("L1", level1_status), ("L2", level2_status))
+                    if str(status.status).lower() == "unknown"
+                ]
+                if incomplete:
+                    # A partial response says nothing about the previous replica
+                    # counts. Keep the existing retry deadline and payload intact.
+                    levels = ",".join(incomplete)
+                    repo.defer_processing_retry(
+                        ark,
+                        f"Store observation incomplete for {levels}",
+                        int(ProcessingErrorCode.REPLICATION_UNAVAILABLE),
+                        delay_seconds=retry_delay,
+                    )
+                    db.commit()
+                    logger.debug(
+                        "replication_deferred ark=%s stage=%s levels=%s reason=unknown",
+                        ark, expected_stage.name if expected_stage is not None else "direct", levels,
+                    )
+                    return {**result, "waiting": 1, "incomplete": 1}
                 if (
                     level2_status.total_replicas == 0
                     and level2_status.status in {"unpinned", "error"}
@@ -645,7 +662,7 @@ class ReplicationReconciliationWorker(_Stats):
                     ark,
                     f"replication reconciliation failed: {exc}",
                     int(ProcessingErrorCode.REPLICATION_UNAVAILABLE),
-                    delay_seconds=max(15, self.first_pin_recheck_seconds),
+                    delay_seconds=retry_delay,
                 )
                 db.commit()
                 self._error(ark, f"replication reconciliation failed: {exc}")
@@ -904,7 +921,8 @@ class ReplicationReconciliationWorker(_Stats):
             self.stats["last_replication_promotion_deferred"] = 0
             self.stats["last_replication_promotion_requested"] = 0
         arks = list(ark_cids)
-        totals = {"checked": 0, "advanced": 0, "waiting": 0, "repaired": 0, "purged": 0, "failed": 0}
+        totals = {"checked": 0, "advanced": 0, "waiting": 0, "repaired": 0, "purged": 0,
+                  "failed": 0, "incomplete": 0}
         with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
             # A row may have changed stages while Store was being queried.
             tasks = [executor.submit(self._reconcile, row.ark, observed, stage)
@@ -917,6 +935,11 @@ class ReplicationReconciliationWorker(_Stats):
         self.stats["total_succeeded"] += totals["advanced"]
         self.stats["total_deferred"] += totals["waiting"]
         self.stats["total_failed"] += totals["failed"]
+        if totals["incomplete"]:
+            logger.info(
+                "replication_incomplete mode=%s deferred_arks=%d checked_arks=%d",
+                self.stats["last_reconciliation_mode"], totals["incomplete"], totals["checked"],
+            )
         self.stats.update(
             {
                 "last_run_page_size": self.page_size,
@@ -924,6 +947,7 @@ class ReplicationReconciliationWorker(_Stats):
                 "last_reconciliation_checked": totals["checked"],
                 "last_reconciliation_advanced": totals["advanced"],
                 "last_reconciliation_waiting": totals["waiting"],
+                "last_reconciliation_incomplete": totals["incomplete"],
                 "last_reconciliation_repaired": totals["repaired"],
                 "last_reconciliation_purged": totals["purged"],
                 "last_reconciliation_failed": totals["failed"] + promotion_failures,
@@ -956,7 +980,8 @@ class ReplicationReconciliationWorker(_Stats):
         # Incomplete observations or Store pressure need the full pause after work.
         productive_page = (
             full_maintenance_page and totals["checked"] == len(durability)
-            and totals["purged"] > 0 and not (totals["failed"] or promotion_failures or error_cids)
+            and totals["purged"] > 0
+            and not (totals["failed"] or totals["incomplete"] or promotion_failures or error_cids)
         )
         if durability and self._stage == ProcessingStage.REPLICATION:
             if productive_page and totals["purged"] == len(durability) and not pressured_cids:

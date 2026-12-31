@@ -887,6 +887,20 @@ These values are required for blockchain operations. DB-only API endpoints and w
 
 ### Logging
 
+The replication worker counts an explicit Store `unknown` for L1, L2 or both
+as one deferred ARK in the in-memory `total_deferred` counter and the last
+cycle's `waiting` count. An incomplete observation alone cannot clear the
+no-progress warning. A missing CID in a response or a failed batch still
+counts toward `total_failed`. The retry uses the existing storage backoff
+(the greater of 15 seconds and the initial first-pin interval), preserving
+prior counts, payload and retry budget.
+
+Look for `replication_incomplete` at INFO for counts per affected cycle and
+`replication_deferred` at DEBUG for the ARK and levels. Check the corresponding
+CID in Store's `cluster_status_incomplete` diagnostics for the actual cause.
+The client sees the same `unknown` status for incomplete reports and
+per-CID backend errors. There is no new persisted counter.
+
 Production logs go to stdout by default. Successful requests, idle worker
 cycles, per-ARK reconciliation, and detailed replication summaries are emitted
 only at `DEBUG`; repeating pause warnings are rate-limited while the condition
