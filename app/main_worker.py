@@ -581,13 +581,35 @@ class _HeartbeatSupervisor:
 
 def _run_durability(worker: ReplicationReconciliationWorker, runtime: dict) -> None:
     """Observe published ARKs on their own clock under the process advisory lock."""
-    while not _shutdown_event.is_set():
-        if check_metadata_storage_health(worker.storage)["available"]:
-            worker.run_publish_cycle()
-            delay, _ = worker.next_wake_plan(runtime)
-        else:
-            delay = _storage_pause_sleep_seconds(runtime)
-        _shutdown_event.wait(delay)
+    def observe_next(deadline: float, excluded: tuple[int, ...]):
+        if _shutdown_event.wait(max(0.0, deadline - time.monotonic())):
+            return None
+        if not check_metadata_storage_health(worker.storage)["available"]:
+            return None
+        if _shutdown_event.is_set():
+            return None
+        return worker.observe_page(excluded)
+
+    # At most one Store request chain can be in flight. Join it before the
+    # outer worker releases the process lock, even on shutdown or failure.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="durability-read") as reader:
+        def read_ahead(deadline: float, excluded: tuple[int, ...]):
+            return reader.submit(observe_next, deadline, excluded)
+
+        page = None
+        while not _shutdown_event.is_set():
+            if page is None and not check_metadata_storage_health(worker.storage)["available"]:
+                _shutdown_event.wait(_storage_pause_sleep_seconds(runtime))
+                continue
+            pending = worker.run_publish_cycle(page=page, read_ahead=read_ahead)
+            page = None
+            if pending is None:
+                delay, _ = worker.next_wake_plan(runtime)
+                _shutdown_event.wait(delay)
+            else:
+                page = pending.result()
+                if page is None:
+                    _shutdown_event.wait(_storage_pause_sleep_seconds(runtime))
 
 
 def run_worker(worker_kind: str = "chain") -> None:

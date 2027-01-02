@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import ceil
 from time import monotonic
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from uuid import uuid4
 
 import httpx
@@ -312,6 +313,23 @@ class MetadataPersistenceWorker(_Stats):
         self._finish(started, before)
 
 
+@dataclass(frozen=True)
+class ReplicationPage:
+    """One read-only observation. Only the owning loop applies its results."""
+
+    started: datetime
+    cycle_start: float
+    observed_at: float
+    unique_cids: list[str]
+    first: list[ReconciliationCandidate]
+    durability: list[ReconciliationCandidate]
+    full: bool
+    promote: bool
+    observed: dict[str, Any]
+    batch_count: int
+    latency_ms: int
+
+
 class ReplicationReconciliationWorker(_Stats):
     """Observe global pin counts, repair missing CIDs, then purge safely."""
 
@@ -478,6 +496,7 @@ class ReplicationReconciliationWorker(_Stats):
     def _reconcile(
         self, ark: str, observed_statuses: Optional[dict[str, Any]] = None,
         expected_stage: ProcessingStage | None = None,
+        candidate: ReconciliationCandidate | None = None,
     ) -> dict[str, int]:
         result = {"checked": 1, "advanced": 0, "waiting": 0, "repaired": 0, "purged": 0, "failed": 0}
         with acquire_ark_lock(ark) as db:
@@ -504,6 +523,11 @@ class ReplicationReconciliationWorker(_Stats):
                 if metadata is None or not metadata.level1_cid or not metadata.original_cid:
                     raise ValueError("metadata CIDs are required for reconciliation")
                 level1_cid, level2_cid = metadata.level1_cid, metadata.original_cid
+                # A queued observation must never repair or complete replacement metadata.
+                if candidate and (record.id, level1_cid, level2_cid) != (
+                    candidate.record_id, candidate.level1_cid, candidate.level2_cid
+                ):
+                    return {**result, "checked": 0}
                 db.commit()
 
                 now = _now()
@@ -727,7 +751,7 @@ class ReplicationReconciliationWorker(_Stats):
         return remaining if self._stage == ProcessingStage.REPLICATION else ceil(remaining)
 
     def _select_page(
-        self, repo: ARKRepository
+        self, repo: ARKRepository, exclude_ids: tuple[int, ...] = (),
     ) -> tuple[list[ReconciliationCandidate], list[ReconciliationCandidate], bool]:
         first = []
         if self._stage != ProcessingStage.REPLICATION:
@@ -738,14 +762,18 @@ class ReplicationReconciliationWorker(_Stats):
             # With a single slot, give a displaced first pin the next turn.
             self._first_pin_owed = False
             return first, [], False
-        if self._maintenance_delay():
+        # A read ahead has already waited for the next start deadline.
+        if not exclude_ids and self._maintenance_delay():
             return first, [], False
 
         # Fill spare slots first. A full page yields one slot per interval.
         slots = max(1, self.page_size - len(first))
         limit = min(slots, (self.promotion_batch_size + 1) // 2)
-        durability = repo.get_reconciliation_candidates(limit, int(ProcessingStage.REPLICATION))
-        self._next_maintenance_poll = monotonic() + self._maintenance_pause()
+        durability = repo.get_reconciliation_candidates(
+            limit, int(ProcessingStage.REPLICATION), exclude_ids=exclude_ids,
+        )
+        if not exclude_ids:
+            self._next_maintenance_poll = monotonic() + self._maintenance_pause()
         self._first_pin_owed = self.page_size == 1 and bool(first and durability)
         full_maintenance_page = not first and len(durability) == limit
         return first[:self.page_size - len(durability)], durability, full_maintenance_page
@@ -756,14 +784,14 @@ class ReplicationReconciliationWorker(_Stats):
             return max(5, self.maintenance_cycle_seconds)
         return self.maintenance_cycle_seconds
 
-    def run_publish_cycle(self) -> None:
-        started, before = self._start()
+    def observe_page(self, exclude_ids: tuple[int, ...] = ()) -> ReplicationPage:
+        started = _now()
         cycle_start = monotonic()
         db = SessionLocal()()
         try:
             repo = ARKRepository(db)
-            maintenance_due = self._maintenance_delay() == 0
-            first, durability, full_maintenance_page = self._select_page(repo)
+            maintenance_due = not exclude_ids and self._maintenance_delay() == 0
+            first, durability, full_maintenance_page = self._select_page(repo, exclude_ids)
             sweep = None
             if (maintenance_due and not first and not durability and self._sweep_interval
                     and monotonic() >= self._next_sweep and self.status_batch_size >= 2):
@@ -784,13 +812,6 @@ class ReplicationReconciliationWorker(_Stats):
             completed = self._idle_sweep(sweep) if sweep else 0
             # A productive batch may continue at the next empty maintenance turn.
             self._next_sweep = monotonic() + (0 if completed else self._sweep_interval)
-        mode = "maintenance" if self._stage == ProcessingStage.REPLICATION else "first_pin"
-        if durability:
-            mode = "mixed" if first else "maintenance"
-        self.stats["last_reconciliation_mode"] = mode
-        self.stats["last_maintenance_block_reason"] = (
-            "critical_backlog" if durability and not self.pin_everywhere and not promote else None
-        )
         unique_cids = sorted({cid for pair in ark_cids.values() for cid in pair})
         # A CID shared with durability must always get a full observation.
         scoped_status = getattr(type(self.storage), "get_scoped_statuses", None)
@@ -839,6 +860,32 @@ class ReplicationReconciliationWorker(_Stats):
             if (_now() - value[0]).total_seconds() < 2
         }
         status_latency_ms = int(max((_now() - batch_started).total_seconds(), 0) * 1000)
+        return ReplicationPage(
+            started=started, cycle_start=cycle_start, observed_at=monotonic(),
+            first=first, durability=durability, full=full_maintenance_page, promote=promote,
+            unique_cids=unique_cids, observed=observed, batch_count=batch_count,
+            latency_ms=status_latency_ms,
+        )
+
+    def run_publish_cycle(
+        self, *, page: ReplicationPage | None = None,
+        read_ahead: Callable[[float, tuple[int, ...]], Future[ReplicationPage | None]] | None = None,
+    ) -> Future[ReplicationPage | None] | None:
+        _, before = self._start()
+        # A stalled SQL writer must not extend the observation cache window.
+        if page is None or monotonic() - page.observed_at >= 2:
+            page = self.observe_page()
+        first, durability, promote = page.first, page.durability, page.promote
+        observed = page.observed
+        unique_cids = page.unique_cids
+        status_latency_ms, batch_count = page.latency_ms, page.batch_count
+        mode = "maintenance" if self._stage == ProcessingStage.REPLICATION else "first_pin"
+        if durability:
+            mode = "mixed" if first else "maintenance"
+        self.stats["last_reconciliation_mode"] = mode
+        self.stats["last_maintenance_block_reason"] = (
+            "critical_backlog" if durability and not self.pin_everywhere and not promote else None
+        )
         confirmed_cids = sum(
             int(getattr(status, "total_replicas", 0) or 0) >= self.target_replicas
             for status in observed.values()
@@ -920,12 +967,21 @@ class ReplicationReconciliationWorker(_Stats):
             self.stats["last_replication_promotion_candidates"] = 0
             self.stats["last_replication_promotion_deferred"] = 0
             self.stats["last_replication_promotion_requested"] = 0
-        arks = list(ark_cids)
+        # Only the independent durability loop can look ahead. An incomplete
+        # observation must back off before another Store request starts.
+        pending = None
+        deadline = page.cycle_start + self.maintenance_cycle_seconds
+        if (read_ahead and self._stage == ProcessingStage.REPLICATION and page.full
+                and not (error_cids or pressured_cids)
+                and all(cid in observed and observed[cid].total_replicas >= self.target_replicas
+                        and str(observed[cid].status).lower() == "pinned" for cid in unique_cids)):
+            pending = read_ahead(deadline, tuple(row.record_id for row in durability))
+
         totals = {"checked": 0, "advanced": 0, "waiting": 0, "repaired": 0, "purged": 0,
                   "failed": 0, "incomplete": 0}
         with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
             # A row may have changed stages while Store was being queried.
-            tasks = [executor.submit(self._reconcile, row.ark, observed, stage)
+            tasks = [executor.submit(self._reconcile, row.ark, observed, stage, row)
                      for rows, stage in ((first, ProcessingStage.AVAILABILITY), (durability, ProcessingStage.REPLICATION))
                      for row in rows]
             for future in as_completed(tasks):
@@ -969,7 +1025,7 @@ class ReplicationReconciliationWorker(_Stats):
         )
         logger.debug(
             "Replication cycle mode=%s arks=%s observed_cids=%s assigned_target=%s pinned=%s remote=%s queued=%s pinning=%s batches=%s promotions_requested=%s promotions_accepted=%s durable_arks=%s waiting=%s transient_deferred=%s status_latency_ms=%s promotion_latency_ms=%s pressure=%.1f%% promotion_budget=%s",
-            self.stats["last_reconciliation_mode"], len(arks), len(unique_cids),
+            self.stats["last_reconciliation_mode"], len(first) + len(durability), len(unique_cids),
             assigned_target, confirmed_cids, remote_cids, queued_cids, pinning_cids,
             batch_count, self.stats.get("last_replication_promotion_requested", 0),
             self.stats.get("last_replication_promotions", 0), totals["purged"],
@@ -979,21 +1035,26 @@ class ReplicationReconciliationWorker(_Stats):
         # A fully observed page that confirmed durability can keep its start deadline.
         # Incomplete observations or Store pressure need the full pause after work.
         productive_page = (
-            full_maintenance_page and totals["checked"] == len(durability)
+            page.full and totals["checked"] == len(durability)
             and totals["purged"] > 0
             and not (totals["failed"] or totals["incomplete"] or promotion_failures or error_cids)
         )
-        if durability and self._stage == ProcessingStage.REPLICATION:
+        if self._stage == ProcessingStage.REPLICATION and (durability or read_ahead):
             if productive_page and totals["purged"] == len(durability) and not pressured_cids:
-                self._next_maintenance_poll = cycle_start + self.maintenance_cycle_seconds
+                self._next_maintenance_poll = deadline
             else:
+                # A lock miss or a concurrent edit invalidates speculative work.
+                if pending is not None:
+                    pending.result()
+                    pending = None
                 self._next_maintenance_poll = monotonic() + self._maintenance_pause()
         elif durability and not productive_page:
             self._next_maintenance_poll = monotonic() + self.maintenance_cycle_seconds
-        self._finish(started, before)
+        self._finish(page.started, before)
         # Publish a single snapshot so the heartbeat never mixes partial cycles.
         if self._stage is not None:
             self._completed_stats = self.stats.copy()
+        return pending
 
     def next_wake_plan(self, runtime: dict[str, Any]) -> tuple[float, str] | None:
         """Return a bounded, due-aware sleep decision for the worker loop."""

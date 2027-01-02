@@ -776,7 +776,21 @@ takes one even on a full page. Shared CIDs receive a full observation.
 
 The independent loop measures `REPLICATION_MAINTENANCE_CYCLE_SECONDS` (default
 5) between starts of full, fully confirmed pages. At 3 seconds, a 2.25-second
-cycle leaves 0.75 seconds to wait. Work never overlaps within the loop.
+cycle leaves 0.75 seconds to wait. When all CIDs on a full page have reached
+the target without pressure or errors, a single reader can start the next
+Store observation at the deadline while the writer finishes SQL. Store
+reads for durability run one at a time. The first-copy loop retains its
+own budget.
+
+The reader excludes the current ARK IDs from the existing ordered query.
+An offset would skip work as rows complete. The reader closes its SQL
+session before contacting Store. Only the writer applies observations,
+in page order. It rechecks eligibility, stage, record ID and both CIDs
+under the ARK lock. It refreshes a page held for two seconds or more.
+A missed lock or an unsuccessful write discards the next page. Shutdown
+joins the reader before releasing the process lock. Reading ahead never
+claims rows, so a restart uses the normal due queue.
+
 Incomplete pages, queued or pinning replicas, and errors require the full
 interval after processing, with a five-second minimum. The same floor applies
 to idle polling. This setting does not advance individual retry deadlines.

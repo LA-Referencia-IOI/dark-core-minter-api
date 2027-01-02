@@ -323,7 +323,7 @@ def test_split_worker_joins_both_cycles_before_unlock(monkeypatch, failing_cycle
     monkeypatch.setattr(main, "shutdown_metadata_storage", lambda: log.append("close"))
     both_started = threading.Barrier(2)
 
-    def cycle(self):
+    def cycle(self, **kwargs):
         name = "availability" if self.durability_worker else "durability"
         both_started.wait(timeout=3)
         if name == failing_cycle:

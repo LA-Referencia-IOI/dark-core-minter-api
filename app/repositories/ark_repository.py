@@ -489,7 +489,7 @@ class ARKRepository:
         ]
 
     def get_reconciliation_candidates(
-        self, limit: int, stage: int
+        self, limit: int, stage: int, *, exclude_ids: tuple[int, ...] = ()
     ) -> List[ReconciliationCandidate]:
         """Load candidate IDs and their two CIDs without fetching stored payloads."""
         if limit <= 0:
@@ -510,6 +510,10 @@ class ARKRepository:
                 ARKRecord.processing_stage == int(stage),
             )
         )
+        # The previous page may be partway through committing. An OFFSET
+        # would skip different rows depending on how many have finished.
+        if exclude_ids:
+            query = query.filter(ARKRecord.id.notin_(exclude_ids))
         reserved = []
         if stage == int(ProcessingStage.AVAILABILITY):
             if limit == 1:

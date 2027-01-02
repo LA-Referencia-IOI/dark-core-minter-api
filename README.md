@@ -78,10 +78,13 @@ next turn goes to a waiting first pin.
 
 For independent durability checks, set `REPLICATION_MAINTENANCE_CYCLE_SECONDS=3`
 to target one full page every three seconds. The loop counts work time and
-waits only for the remaining fraction. Pages never overlap. This cadence
-requires every ARK to reach its target without queued, pinning or error
-reports. Otherwise the loop waits at least five seconds after processing.
-An empty queue is polled no faster than every five seconds.
+waits only for the remaining fraction. When every CID on a full page is
+pinned at its target without queued, pinning or error reports, the loop can
+read the next page from Store while SQL finishes the current page. It keeps
+one durability read in flight at most and commits pages in order.
+Short pages, errors and incomplete results keep the five-second minimum
+pause after processing. An empty queue is polled no faster than every five
+seconds.
 
 Shared turns retain their existing policy. A full maintenance page can keep
 its start deadline if at least one ARK completes and all observations succeed.

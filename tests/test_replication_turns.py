@@ -404,7 +404,16 @@ def test_short_interval_only_for_complete_independent_pages(
     worker = publisher.ReplicationReconciliationWorker.for_worker(
         storage, page_size=2, concurrency=2, pin_everywhere=True, maintenance_cycle_seconds=3,
     ).durability_worker
-    worker.run_publish_cycle()
+    read_ahead = Mock()
+    pending = worker.run_publish_cycle(read_ahead=read_ahead)
+    if scenario == "complete":
+        assert pending is read_ahead.return_value
+        read_ahead.assert_called_once()
+        deadline, excluded = read_ahead.call_args.args
+        assert deadline == 103 and len(set(excluded)) == 2
+    else:
+        assert pending is None
+        read_ahead.assert_not_called()
     assert worker.next_wake_plan({}) == (delay, "maintenance_paced")
     if delay:
         clock += delay - 0.01
@@ -499,3 +508,151 @@ def test_unknown_is_one_deferral_and_retries_on_schedule(
         row = db.query(ARKRecord).one()
         assert row.processing_stage == (ProcessingStage.COMPLETE if published else ProcessingStage.CHAIN)
     storage.ensure_replication.assert_not_called()
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_durability_reads_next_page_while_sql_is_busy(test_db_engine, monkeypatch, interrupt):
+    """Hold the first ARK before its commit and require the second page to arrive."""
+    from threading import Event, Timer
+
+    from app import main_worker as main
+
+    stop, second_read = Event(), Event()
+    monkeypatch.setattr(main, "_shutdown_event", stop)
+    monkeypatch.setattr(main, "check_metadata_storage_health", lambda _: {"available": True})
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: sessionmaker(bind=test_db_engine))
+    monkeypatch.setattr(publisher, "acquire_ark_lock", lambda _: Session(test_db_engine))
+    with Session(test_db_engine) as db:
+        for i in range(3):
+            enqueue(db, f"page-{i}", published=True)
+        db.commit()
+
+    calls = []
+
+    def observe(cids):
+        calls.append(cids)
+        if len(calls) == 2:
+            if interrupt:
+                stop.set()
+            second_read.set()
+        return dict.fromkeys(cids, SimpleNamespace(status="pinned", total_replicas=2))
+
+    storage = Mock()
+    storage.get_replication_statuses.side_effect = observe
+    worker = publisher.ReplicationReconciliationWorker.for_worker(
+        storage, pin_everywhere=True, page_size=2, maintenance_cycle_seconds=1,
+    ).durability_worker
+    reconcile = worker._reconcile
+    writes = []
+
+    def guarded(ark, *args):
+        writes.append(ark)
+        if len(writes) == 1:
+            assert second_read.wait(4)
+        result = reconcile(ark, *args)
+        if len(writes) == 3:
+            stop.set()
+        return result
+
+    monkeypatch.setattr(worker, "_reconcile", guarded)
+    watchdog = Timer(8, stop.set)
+    watchdog.start()
+    try:
+        main._run_durability(worker, {})
+    finally:
+        watchdog.cancel()
+    assert calls == [
+        ["page-0-l1", "page-0-l2", "page-1-l1", "page-1-l2"],
+        ["page-2-l1", "page-2-l2"],
+    ]
+    if interrupt:
+        assert len(writes) == worker.stats["total_succeeded"] == 2
+        with Session(test_db_engine) as db:
+            assert db.query(ARKMetadata).filter_by(original_content="retained").count() == 1
+        # The next process must observe the unfinished row again, never replay the first page.
+        restarted = publisher.ReplicationReconciliationWorker.for_worker(
+            storage, pin_everywhere=True, page_size=2,
+        ).durability_worker
+        restarted.run_publish_cycle()
+        assert restarted.stats["total_succeeded"] == 1
+        assert calls[2:] == [["page-2-l1", "page-2-l2"]]
+    else:
+        assert len(set(writes)) == len(writes) == worker.stats["total_succeeded"] == 3
+    with Session(test_db_engine) as db:
+        assert all(m.original_content is None for m in db.query(ARKMetadata))
+
+
+@pytest.mark.parametrize("change", ["cid", "defer", "stage", "expired"])
+def test_prefetched_result_rechecks_the_locked_row(test_db_engine, monkeypatch, change):
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: sessionmaker(bind=test_db_engine))
+    monkeypatch.setattr(publisher, "acquire_ark_lock", lambda _: Session(test_db_engine))
+    with Session(test_db_engine) as db:
+        enqueue(db, "pending", published=True)
+        db.commit()
+    storage = Mock()
+    storage.get_replication_statuses.side_effect = lambda cids: dict.fromkeys(
+        cids, SimpleNamespace(status="pinned", total_replicas=2)
+    )
+    worker = publisher.ReplicationReconciliationWorker.for_worker(
+        storage, pin_everywhere=True,
+    ).durability_worker
+    page = worker.observe_page()
+    with Session(test_db_engine) as db:
+        row = db.query(ARKRecord).one()
+        if change == "expired":
+            monkeypatch.setattr(publisher, "monotonic", lambda: page.observed_at + 6)
+            storage.get_replication_statuses.side_effect = lambda cids: dict.fromkeys(
+                cids, SimpleNamespace(status="unknown", total_replicas=0)
+            )
+        elif change == "cid":
+            db.query(ARKMetadata).one().original_cid = "replacement-l2"
+        elif change == "defer":
+            row.processing_status = ProcessingStatus.WAITING
+            row.next_action_at = publisher._now() + timedelta(hours=1)
+        else:
+            row.processing_stage = ProcessingStage.METADATA
+        db.commit()
+    if change == "expired":
+        monkeypatch.setattr(publisher, "_now", lambda: page.started + timedelta(seconds=6))
+    worker.run_publish_cycle(page=page)
+    if change == "expired":
+        assert worker.stats["last_reconciliation_incomplete"] == 1
+        assert storage.get_replication_statuses.call_count == 2
+    else:
+        assert worker.stats["last_reconciliation_checked"] == 0
+        assert storage.get_replication_statuses.call_count == 1
+    with Session(test_db_engine) as db:
+        meta = db.query(ARKMetadata).one()
+        assert meta.original_content == "retained" and meta.payload_purged_at is None
+
+
+def test_lock_miss_drops_lookahead_and_preserves_retry(test_db_engine, monkeypatch):
+    from concurrent.futures import Future
+
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: sessionmaker(bind=test_db_engine))
+    monkeypatch.setattr(publisher, "monotonic", lambda: 10.0)
+    with Session(test_db_engine) as db:
+        for i in range(2):
+            enqueue(db, f"row-{i}", published=True)
+        db.commit()
+    storage = Mock()
+    storage.get_replication_statuses.side_effect = lambda cids: dict.fromkeys(
+        cids, SimpleNamespace(status="pinned", total_replicas=2)
+    )
+    worker = publisher.ReplicationReconciliationWorker.for_worker(
+        storage, page_size=1, pin_everywhere=True, maintenance_cycle_seconds=3,
+    ).durability_worker
+    monkeypatch.setattr(worker, "_reconcile", lambda *args: {"checked": 0})
+
+    def read_ahead(deadline, excluded):
+        assert deadline == 13.0
+        future = Future()
+        page = worker.observe_page(excluded)
+        assert [r.ark for r in page.durability] == ["ark:12345/row-1"]
+        future.set_result(page)
+        return future
+
+    assert worker.run_publish_cycle(read_ahead=read_ahead) is None
+    assert worker.next_wake_plan({}) == (5, "maintenance_paced")
+    with Session(test_db_engine) as db:
+        assert all(m.original_content == "retained" for m in db.query(ARKMetadata))
